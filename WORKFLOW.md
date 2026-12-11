@@ -48,7 +48,7 @@ The operator enters:
 - Booking title.
 - Total amount.
 - ISO currency.
-- Checkout hold window.
+- Overseas currency (USD, EUR, GBP, SGD, CAD, or AUD).
 - Checkout Session or Payment Link mode.
 - Participant names, optional emails, and optional weights.
 
@@ -60,7 +60,7 @@ Sample scenario buttons populate the form without contacting Stripe. The form su
 
 `POST /api/splits` performs the authoritative validation:
 
-1. Validate title, currency, mode, deadline, and participants.
+1. Validate title, currency, mode, and participants.
 2. Convert the total to integer minor units with `Decimal` rounding.
 3. Split the total by equal or positive weighted shares.
 4. Enforce the configured minimum Stripe charge per share.
@@ -83,14 +83,14 @@ GET /api/bookings/<bookingid>
 
 The response includes:
 
-- Booking metadata and deadline.
+- Booking metadata.
 - `pending`, `paid`, `failed`, or `expired` share states.
 - Paid, failed, and total share counts.
 - `locked`, which is true only when every share is paid.
 
 The UI displays the settlement banner, progress bar, participant amount, share ID, attempt number, status badge, copy-link feedback, payment link, and reissue action.
 
-The **Refresh now** action adds `?sync=1`. That asks the server to reconcile unpaid shares directly with Stripe before returning the latest state. Normal polling uses the endpoint without the sync query.
+The **Refresh now** action fetches current server state. Payment state changes only after a valid Stripe webhook.
 
 ## 5. Handle payment events
 
@@ -128,7 +128,7 @@ The booking-scoped compatibility route is also preserved:
 POST /api/bookings/<bookingid>/shares/<shareid>/reissue
 ```
 
-The server rejects reissue when the booking is locked, the deadline has passed, or the share is already paid. Otherwise it creates a new Stripe payment surface, increments `attempts`, resets the share to `pending`, and persists the new Stripe IDs and URL.
+The server rejects reissue when the booking is locked or the share is already paid. Otherwise it creates a new Stripe payment surface, increments `attempts`, resets the share to `pending`, and persists the new Stripe IDs and URL. A `refid` per attempt ensures webhook events from superseded payment surfaces are ignored.
 
 ## 7. Persistence and locking
 

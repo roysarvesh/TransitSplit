@@ -13,12 +13,12 @@ Overseas group bookings often require one organizer to pay the full amount upfro
 - Stripe Payment Links backed by Stripe Prices for shareable participant links.
 - Optional Stripe Customer creation when a participant email is supplied.
 - `bookingid`, `shareid`, and `attempt` metadata on Stripe objects.
-- Checkout hold windows from 5 minutes through 24 hours.
+- Open-until-settled lifecycle: a split stays open until every share is paid.
 - Signed webhook verification against the raw request body.
 - `event.id` deduplication.
 - Stale webhook protection when a share has been re-issued.
 - File-backed local state in `data/state.json`.
-- Live browser polling, manual Stripe reconciliation, reissue actions, and a settlement activity log.
+- Live browser polling, safe unpaid-only deletion, reissue actions, and a settlement activity log.
 
 ## Architecture
 
@@ -106,7 +106,9 @@ Use any future expiry date and valid CVC/ZIP values when requested.
 | `GET` | `/` | Render the operator UI. |
 | `GET` | `/api/health` | Return non-sensitive readiness flags and counts. |
 | `POST` | `/api/splits` | Validate the brief and create per-participant Stripe objects. |
-| `GET` | `/api/bookings/<bookingid>` | Return booking, share, deadline, and lock state. Add `?sync=1` for a Stripe reconciliation. |
+| `GET` | `/api/bookings` | List saved split sessions for the switcher. |
+| `GET` | `/api/bookings/<bookingid>` | Return booking, share, and lock state. |
+| `DELETE` | `/api/bookings/<bookingid>` | Delete only when no share has been paid; otherwise return `409`. |
 | `POST` | `/api/shares/<shareid>/reissue` | Re-issue an unpaid share. |
 | `POST` | `/api/bookings/<bookingid>/shares/<shareid>/reissue` | Booking-scoped reissue route. |
 | `POST` | `/webhooks/stripe` | Verify Stripe events and update share statuses. |
@@ -130,7 +132,7 @@ The booking lock is derived only when at least one share exists and every share 
 ./venv/bin/python -m unittest discover -s tests -v
 ```
 
-The test suite covers exact and weighted splitting, minimum-share validation, customer and Checkout creation, webhook signature rejection, expiration, reissue, stale-attempt protection, duplicate events, final locking, state reload, and frontend secret-prefix hygiene.
+The test suite covers exact and weighted splitting, minimum-share validation, customer and Checkout creation, webhook signature rejection, reissue, stale-attempt protection, duplicate events, final locking, state reload, and frontend secret-prefix hygiene.
 
 ## Current prototype boundaries
 

@@ -8,9 +8,8 @@
     usd: "USD settles in cents (2 decimals). Dynamic payment methods adapt to each buyer's locale.",
     eur: "EUR supports SEPA/card methods depending on your Stripe Dashboard payment method settings.",
     gbp: "GBP settles in pence (2 decimals). Ideal for UK & Eurostar group bookings.",
-    jpy: "JPY is a zero-decimal currency — enter whole yen amounts (no decimal places).",
     sgd: "SGD settles in cents (2 decimals). Supports cards and regional wallets enabled on Stripe.",
-    aud: "AUD settles in cents (2 decimals). Cross-border FX conversion is handled by Stripe Checkout.",
+    aud: "AUD settles in cents (2 decimals).",
     cad: "CAD settles in cents (2 decimals). Ensure total per share meets Stripe's minimum charge."
   };
 
@@ -43,10 +42,10 @@
         { name: "Sofia", weight: 1 }
       ]
     },
-    jpy3: {
-      title: "Shinkansen Reserved Car",
-      totalamount: "30000",
-      currency: "jpy",
+    sgd3: {
+      title: "Tokyo Rail / Weighted Split",
+      totalamount: "300.00",
+      currency: "sgd",
       mode: "checkout",
       members: [
         { name: "Kenji", weight: 2 },
@@ -64,7 +63,6 @@
   const titleInput = document.getElementById("title");
   const amountInput = document.getElementById("totalamount");
   const currencySelect = document.getElementById("currency");
-  const deadlineSelect = document.getElementById("deadlineMinutes");
   const modeInputs = document.querySelectorAll('input[name="mode"]');
   const modeMicrocopy = document.getElementById("modeMicrocopy");
   const guardrailNote = document.getElementById("guardrailNote");
@@ -86,15 +84,18 @@
   const bookingIdEl = document.getElementById("bookingIdText");
   const bookingTotalEl = document.getElementById("bookingTotal");
   const bookingModeEl = document.getElementById("bookingMode");
-  const deadlineCountdownEl = document.getElementById("deadlineCountdown");
   const lockPill = document.getElementById("lockPill");
   const progressLabel = document.getElementById("progressLabel");
   const pollLabel = document.getElementById("pollLabel");
   const progressTrack = document.getElementById("progressTrack");
   const progressFill = document.getElementById("progressFill");
   const refreshNowBtn = document.getElementById("refreshNowBtn");
+  const savedSplitsSelect = document.getElementById("savedSplitsSelect");
+  const deleteSplitBtn = document.getElementById("deleteSplitBtn");
   const shareList = document.getElementById("shareList");
   const activityList = document.getElementById("activityList");
+  const showLogs = document.getElementById("showLogs");
+  const activityPanel = document.getElementById("activityPanel");
   const liveAnnouncer = document.getElementById("liveAnnouncer");
 
   // State
@@ -104,11 +105,11 @@
     { name: "Charlie", email: "", weight: 1 }
   ];
   let activeBookingId = null;
-  let activeExpiresAt = null;
   let pollTimer = null;
-  let countdownTimer = null;
   let previousShareStatuses = {};
   let previousLocked = null;
+  let pollInFlight = false;
+  let pollGeneration = 0;
 
   // Theme Initialization
   function applyTheme(theme) {
@@ -200,7 +201,7 @@
   function renderParticipants() {
     const useWeights = customWeightsToggle.checked;
     const useEmails = includeEmailsToggle && includeEmailsToggle.checked;
-    participantList.innerHTML = "";
+    participantList.replaceChildren();
 
     participants.forEach((member, idx) => {
       const row = document.createElement("div");
@@ -297,6 +298,7 @@
   }
 
   function appendActivity(message) {
+    if (!activityList) return;
     const li = document.createElement("li");
     li.className = "activity-item";
     const msgSpan = document.createElement("span");
@@ -322,30 +324,24 @@
     bookingIdEl.textContent = booking.bookingid;
     bookingTotalEl.textContent = booking.totalamount;
     bookingModeEl.textContent = booking.mode === "checkout" ? "Checkout Session" : "Payment Link";
-    activeExpiresAt = booking.expiresat || null;
-    updateCountdownDisplay(booking.locked);
+    activeBookingId = booking.bookingid;
+    deleteSplitBtn.hidden = booking.paidcount !== 0;
+    deleteSplitBtn.disabled = booking.paidcount !== 0;
 
     const pct = booking.totalshares > 0
       ? Math.round((booking.paidcount / booking.totalshares) * 100)
       : 0;
     progressLabel.textContent = `${booking.paidcount} / ${booking.totalshares} shares paid`;
+    progressFill.style.setProperty("--progress", `${pct}%`);
     progressFill.style.width = `${pct}%`;
     progressFill.classList.toggle("complete", Boolean(booking.locked));
     if (progressTrack) progressTrack.setAttribute("aria-valuenow", String(pct));
 
     if (booking.locked) {
       lockPill.className = "status-pill pill-paid";
-      lockPill.textContent = "LOCKED — ALL SHARES PAID";
+      lockPill.textContent = "LOCKED — SETTLED";
       pollLabel.textContent = "Settlement complete";
       stopPolling();
-    } else if (booking.expired) {
-      lockPill.className = "status-pill pill-failed";
-      lockPill.textContent = "EXPIRED — DEADLINE PASSED";
-      pollLabel.textContent = "Booking deadline passed";
-      stopPolling();
-    } else if (booking.failedcount > 0) {
-      lockPill.className = "status-pill pill-failed";
-      lockPill.textContent = "ACTION REQUIRED — FAILED SHARE";
     } else {
       lockPill.className = "status-pill pill-pending";
       lockPill.textContent = "OPEN — AWAITING SHARES";
@@ -369,7 +365,7 @@
     }
     previousLocked = booking.locked;
 
-    shareList.innerHTML = "";
+    shareList.replaceChildren();
     for (const share of booking.shares) {
       const card = document.createElement("div");
       card.className = "share-card";
@@ -424,7 +420,7 @@
       openBtn.textContent = "Open payment link";
 
       actions.appendChild(badge);
-      if (share.status !== "paid" && !booking.locked && !booking.expired) {
+      if (share.status !== "paid" && !booking.locked) {
         const reissueBtn = document.createElement("button");
         reissueBtn.type = "button";
         reissueBtn.className = "btn btn-reissue";
@@ -461,15 +457,46 @@
     }
   }
 
-  async function fetchBooking(bookingId, sync = false) {
-    const query = sync ? "?sync=1" : "";
-    const resp = await fetch(`/api/bookings/${encodeURIComponent(bookingId)}${query}`);
+  async function refreshBookingList(preferredBookingId = activeBookingId) {
+    const resp = await fetch("/api/bookings");
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.error || "Failed to load saved splits");
+
+    const bookings = data.bookings || [];
+    savedSplitsSelect.replaceChildren();
+    if (bookings.length === 0) {
+      const option = document.createElement("option");
+      option.value = "";
+      option.textContent = "No saved splits";
+      savedSplitsSelect.appendChild(option);
+      savedSplitsSelect.disabled = true;
+      return bookings;
+    }
+
+    for (const booking of bookings) {
+      const option = document.createElement("option");
+      option.value = booking.bookingid;
+      const state = booking.locked ? "SETTLED" : "OPEN";
+      option.textContent = `${booking.title} — ${booking.paidcount}/${booking.totalshares} paid · ${state}`;
+      savedSplitsSelect.appendChild(option);
+    }
+    savedSplitsSelect.disabled = false;
+    const selected = bookings.find((booking) => booking.bookingid === preferredBookingId) || bookings[0];
+    savedSplitsSelect.value = selected.bookingid;
+    return bookings;
+  }
+
+  async function fetchBooking(bookingId) {
+    const resp = await fetch(`/api/bookings/${encodeURIComponent(bookingId)}`);
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || "Failed to load booking");
     renderBooking(data);
+    await refreshBookingList(bookingId);
+    return data;
   }
 
   function stopPolling() {
+    pollGeneration += 1;
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -479,10 +506,18 @@
   function startPolling(bookingId) {
     stopPolling();
     activeBookingId = bookingId;
+    const generation = pollGeneration;
     pollLabel.textContent = "Auto-polling every 3s";
-    pollTimer = setInterval(() => {
-      if (activeBookingId) {
-        fetchBooking(activeBookingId).catch(() => {});
+    pollTimer = setInterval(async () => {
+      if (!activeBookingId || pollInFlight || generation !== pollGeneration) return;
+      const requestedId = activeBookingId;
+      pollInFlight = true;
+      try {
+        await fetchBooking(requestedId);
+      } catch (err) {
+        showTrackerError(err.message);
+      } finally {
+        pollInFlight = false;
       }
     }, 3000);
   }
@@ -520,9 +555,78 @@
   refreshNowBtn.addEventListener("click", () => {
     if (!activeBookingId) return;
     clearTrackerError();
-    fetchBooking(activeBookingId, true)
-      .then(() => appendActivity("Synced latest status with Stripe."))
+    fetchBooking(activeBookingId)
+      .then(() => appendActivity("Refreshed status; payments are verified by Stripe webhooks."))
       .catch((err) => showTrackerError(err.message));
+  });
+
+  savedSplitsSelect.addEventListener("change", async () => {
+    const bookingId = savedSplitsSelect.value;
+    if (!bookingId) return;
+    stopPolling();
+    previousShareStatuses = {};
+    previousLocked = null;
+    activityList.replaceChildren();
+    try {
+      const booking = await fetchBooking(bookingId);
+      appendActivity(`Opened saved split ${bookingId}.`);
+      if (!booking.locked) startPolling(bookingId);
+      const url = new URL(window.location.href);
+      url.searchParams.set("booking_id", bookingId);
+      url.searchParams.delete("session_id");
+      window.history.replaceState({}, "", url);
+    } catch (err) {
+      showTrackerError(err.message);
+    }
+  });
+
+  showLogs.addEventListener("change", () => {
+    activityPanel.hidden = !showLogs.checked;
+    localStorage.setItem("transitsplit_show_logs", String(showLogs.checked));
+  });
+  if (localStorage.getItem("transitsplit_show_logs") === "false") showLogs.checked = false;
+  activityPanel.hidden = !showLogs.checked;
+
+  deleteSplitBtn.addEventListener("click", async () => {
+    if (!activeBookingId || deleteSplitBtn.disabled) return;
+    if (!window.confirm("Delete this unpaid split? This removes it from your saved splits.")) return;
+
+    const bookingId = activeBookingId;
+    deleteSplitBtn.disabled = true;
+    clearTrackerError();
+    try {
+      const resp = await fetch(`/api/bookings/${encodeURIComponent(bookingId)}`, { method: "DELETE" });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || "Failed to delete split");
+
+      stopPolling();
+      activeBookingId = null;
+      previousShareStatuses = {};
+      previousLocked = null;
+      const bookings = await refreshBookingList(null);
+      const url = new URL(window.location.href);
+      url.searchParams.delete("booking_id");
+      url.searchParams.delete("session_id");
+      window.history.replaceState({}, "", url);
+
+      if (bookings.length > 0) {
+        activityList.replaceChildren();
+        const booking = await fetchBooking(bookings[0].bookingid);
+        if (!booking.locked) startPolling(bookings[0].bookingid);
+      } else {
+        trackerContent.classList.add("hidden");
+        trackerEmpty.classList.remove("hidden");
+      }
+    } catch (err) {
+      let message = err.message;
+      try {
+        if (activeBookingId === bookingId) await fetchBooking(bookingId);
+      } catch (refreshError) {
+        message = `${message}. Could not refresh split status: ${refreshError.message}`;
+      }
+      if (!deleteSplitBtn.hidden) deleteSplitBtn.disabled = false;
+      showTrackerError(message);
+    }
   });
 
   splitForm.addEventListener("submit", async (e) => {
@@ -560,23 +664,28 @@
           totalamount: amountInput.value,
           currency: currencySelect.value,
           mode: selectedMode(),
-          deadline_minutes: Number(deadlineSelect.value),
           members: cleanedMembers
         })
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || "Unable to create split");
+      if (!data.bookingid || !Array.isArray(data.shares) || data.shares.length === 0) {
+        throw new Error("The server created no participant links. Check the Stripe configuration and try again.");
+      }
 
       previousShareStatuses = {};
       previousLocked = false;
-      activityList.innerHTML = "";
+      activityList.replaceChildren();
       appendActivity(`Created booking ${data.bookingid} (${data.totalshares} shares via ${data.mode}).`);
       renderBooking(data);
+      document.getElementById("stage-02").scrollIntoView({ behavior: "smooth", block: "start" });
+      await refreshBookingList(data.bookingid);
       startPolling(data.bookingid);
 
       const url = new URL(window.location.href);
       url.searchParams.set("booking_id", data.bookingid);
       window.history.replaceState({}, "", url);
+      document.getElementById("stage-02").scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (err) {
       showFormError(err.message);
     } finally {
@@ -585,29 +694,6 @@
       submitLabel.textContent = "Generate Group Payment Links";
     }
   });
-
-  function updateCountdownDisplay(isLocked = false) {
-    if (isLocked) {
-      deadlineCountdownEl.textContent = "Settled";
-      return;
-    }
-    if (!activeExpiresAt) {
-      deadlineCountdownEl.textContent = "--:--";
-      return;
-    }
-    const msLeft = Date.parse(activeExpiresAt) - Date.now();
-    if (msLeft <= 0) {
-      deadlineCountdownEl.textContent = "EXPIRED";
-      return;
-    }
-    const totalSec = Math.floor(msLeft / 1000);
-    const hrs = Math.floor(totalSec / 3600);
-    const mins = Math.floor((totalSec % 3600) / 60);
-    const secs = totalSec % 60;
-    deadlineCountdownEl.textContent = hrs > 0
-      ? `${hrs}h ${String(mins).padStart(2, "0")}m`
-      : `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-  }
 
   async function checkHealth() {
     try {
@@ -642,7 +728,6 @@
     });
   });
 
-  countdownTimer = setInterval(() => updateCountdownDisplay(previousLocked === true), 1000);
   checkHealth();
 
   // Initial render & resume booking from ?booking_id=...
@@ -651,13 +736,16 @@
 
   const urlParams = new URLSearchParams(window.location.search);
   const initialBookingId = urlParams.get("booking_id");
-  const returnedFromCheckout = urlParams.has("session_id");
-  if (initialBookingId) {
-    fetchBooking(initialBookingId, returnedFromCheckout)
-      .then(() => {
-        appendActivity(`Resumed tracking booking ${initialBookingId}.`);
-        startPolling(initialBookingId);
-      })
-      .catch((err) => showFormError(err.message));
-  }
+  refreshBookingList(initialBookingId)
+    .then((bookings) => {
+      const booking = bookings.find((item) => item.bookingid === initialBookingId) || bookings[0];
+      if (!booking) return;
+      previousShareStatuses = {};
+      previousLocked = null;
+      return fetchBooking(booking.bookingid).then((loadedBooking) => {
+        appendActivity(`Resumed tracking booking ${booking.bookingid}.`);
+        if (!loadedBooking.locked) startPolling(booking.bookingid);
+      });
+    })
+    .catch((err) => showTrackerError(err.message));
 })();

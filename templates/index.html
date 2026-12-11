@@ -3,198 +3,35 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TransitSplit — Cross-Border Group Split Checkout</title>
+  <meta name="theme-color" content="#f3f0e9" />
+  <title>TransitSplit — Settlement studio</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}" />
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true">TS</div>
-        <div>
-          <h1>TransitSplit</h1>
-          <p>Exact integer-cent group splits &amp; webhook-verified settlement</p>
-        </div>
-      </div>
-      <div class="topbar-actions">
-        <span id="healthPill" class="health-pill" title="Backend &amp; Stripe readiness">
-          <span id="healthDot" class="health-dot warn" aria-hidden="true"></span>
-          <span id="healthText">Checking status...</span>
-        </span>
-        <button id="themeToggle" type="button" class="btn btn-secondary" aria-pressed="false">
-          Dark Mode
-        </button>
-      </div>
+      <a class="brand" href="/" aria-label="TransitSplit home"><span class="brand-mark" aria-hidden="true">TS</span><span class="brand-copy"><strong>TransitSplit</strong><small>Settlement studio / 2026</small></span></a>
+      <div class="topbar-actions"><span id="healthPill" class="health-pill" title="Backend &amp; Stripe readiness"><span id="healthDot" class="health-dot warn" aria-hidden="true"></span><span id="healthText">Checking status...</span></span><button id="themeToggle" type="button" class="btn btn-secondary" aria-pressed="false">Dark Mode</button></div>
     </div>
   </header>
-
-  <main class="shell">
-    <!-- Left: Interactive Split Builder -->
-    <section class="card" aria-labelledby="builderHeading">
-      <div class="card-header">
-        <div>
-          <h2 id="builderHeading" class="card-title">Create Group Split</h2>
-          <p class="card-subtitle">Configure itinerary total, Stripe flow, and participant shares.</p>
-        </div>
-      </div>
-
-      <div class="presets" role="group" aria-label="Quick demo presets">
-        <button type="button" class="preset-btn" data-preset="usd3">3-way USD Trip</button>
-        <button type="button" class="preset-btn" data-preset="gbp4">4-way GBP Pass</button>
-        <button type="button" class="preset-btn" data-preset="jpy3">Weighted JPY Rail</button>
-      </div>
-
-      <div id="formError" class="error-banner hidden" role="alert"></div>
-
-      <form id="splitForm" novalidate>
-        <div class="field">
-          <label for="title">Booking / Itinerary Title</label>
-          <input id="title" name="title" type="text" value="Tokyo Group Rail &amp; Tour Pass" required />
-        </div>
-
-        <div class="field-grid">
-          <div class="field">
-            <label for="totalamount">Total Amount</label>
-            <input id="totalamount" name="totalamount" type="number" step="0.01" min="0.01" value="100.00" required />
-          </div>
-          <div class="field">
-            <label for="currency">Currency</label>
-            <select id="currency" name="currency">
-              <option value="usd" selected>USD — US Dollar</option>
-              <option value="eur">EUR — Euro</option>
-              <option value="gbp">GBP — British Pound</option>
-              <option value="jpy">JPY — Japanese Yen</option>
-              <option value="sgd">SGD — Singapore Dollar</option>
-              <option value="aud">AUD — Australian Dollar</option>
-              <option value="cad">CAD — Canadian Dollar</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="field">
-          <label for="deadlineMinutes">Settlement Deadline</label>
-          <select id="deadlineMinutes" name="deadline_minutes">
-            <option value="30">30 minutes (Checkout auto-expires)</option>
-            <option value="60" selected>60 minutes (Default)</option>
-            <option value="180">3 hours</option>
-            <option value="1440">24 hours</option>
-          </select>
-        </div>
-
-        <div id="guardrailNote" class="guardrail"></div>
-
-        <div class="field">
-          <label>Stripe Payment Flow</label>
-          <div class="segmented" role="radiogroup" aria-label="Stripe Payment Flow">
-            <label class="mode-option">
-              <input type="radio" name="mode" value="checkout" checked />
-              <span class="mode-card">
-                <span class="mode-title">Checkout Session</span>
-                <span class="mode-desc">One-time hosted session</span>
-              </span>
-            </label>
-            <label class="mode-option">
-              <input type="radio" name="mode" value="link" />
-              <span class="mode-card">
-                <span class="mode-title">Payment Link</span>
-                <span class="mode-desc">Shareable link per member</span>
-              </span>
-            </label>
-          </div>
-          <p id="modeMicrocopy" class="card-subtitle" style="margin-top: 8px;"></p>
-        </div>
-
-        <div class="field">
-          <div class="participants-header">
-            <label style="margin: 0;">Participants &amp; Live Share Preview</label>
-            <label class="toggle-wrap">
-              <input id="customWeightsToggle" type="checkbox" />
-              <span>Custom weights</span>
-            </label>
-          </div>
-
-          <div id="participantList" class="participant-list"></div>
-
-          <button id="addParticipantBtn" type="button" class="btn btn-secondary">
-            + Add Participant
-          </button>
-        </div>
-
-        <div class="preview-bar tabular">
-          <span>Minor units: <strong id="previewTotalMinor">0 cents</strong></span>
-          <span id="previewSumCheck">Exact sum: 0.00 USD</span>
-        </div>
-
-        <button id="submitBtn" type="submit" class="btn btn-primary">
-          <span id="submitSpinner" class="spinner hidden" aria-hidden="true"></span>
-          <span id="submitLabel">Generate Group Payment Links</span>
-        </button>
-      </form>
-    </section>
-
-    <!-- Right: Live Booking & Settlement Tracker -->
-    <section class="card" aria-labelledby="trackerHeading">
-      <div class="card-header">
-        <div>
-          <h2 id="trackerHeading" class="card-title">Live Settlement Tracker</h2>
-          <p class="card-subtitle">Hard lock rule: booking locks only after all shares clear via webhook.</p>
-        </div>
-      </div>
-
-      <div id="liveAnnouncer" class="sr-only" aria-live="polite" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);"></div>
-
-      <div id="trackerEmpty" class="empty-state">
-        <h3>No active booking yet</h3>
-        <p>Create a split on the left to generate individual Stripe payment URLs and track live webhook settlement.</p>
-      </div>
-
-      <div id="trackerContent" class="hidden">
-        <div class="card-header" style="margin-bottom: 12px;">
-          <div>
-            <h3 id="bookingTitle" class="card-title" style="font-size: 1.1rem;"></h3>
-            <div class="booking-meta">
-              <span>ID: <code id="bookingIdText" class="mono"></code></span>
-              <span>Total: <strong id="bookingTotal" class="tabular"></strong></span>
-              <span>Mode: <strong id="bookingMode"></strong></span>
-              <span>Deadline: <strong id="deadlineCountdown" class="tabular">--:--</strong></span>
-            </div>
-          </div>
-          <span id="lockPill" class="status-pill pill-pending">UNLOCKED — AWAITING SHARES</span>
-        </div>
-
-        <div class="progress-wrap">
-          <div class="progress-labels tabular">
-            <span id="progressLabel">0 / 0 shares paid</span>
-            <span id="pollLabel">Auto-polling every 3s</span>
-          </div>
-          <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
-            <div id="progressFill" class="progress-fill"></div>
-          </div>
-        </div>
-
-        <div style="display: flex; justify-content: flex-end; margin-bottom: 12px;">
-          <button id="refreshNowBtn" type="button" class="btn btn-secondary">Refresh Now</button>
-        </div>
-
-        <div id="shareList" class="share-list"></div>
-
-        <details class="testcards-bar">
-          <summary>Demo Test Cards (One-Click Copy)</summary>
-          <div class="testcards-grid">
-            <button type="button" class="btn btn-secondary copy-card-btn" data-card="4242424242424242">Copy Success (4242...4242)</button>
-            <button type="button" class="btn btn-secondary copy-card-btn" data-card="4000000000000002">Copy Decline (4000...0002)</button>
-            <button type="button" class="btn btn-secondary copy-card-btn" data-card="4000000000003220">Copy 3DS Auth (4000...3220)</button>
-          </div>
-        </details>
-
-        <details class="activity-panel" open>
-          <summary>Live Event / Activity Log</summary>
-          <ul id="activityList" class="activity-list"></ul>
-        </details>
+  <main id="main" class="shell">
+    <section class="hero" aria-labelledby="pageHeading"><div class="eyebrow">Payment operations / live workspace</div><h1 id="pageHeading">One brief.<br /><em>Every share settled.</em></h1><div class="hero-foot"><p>Configure the split, publish participant links, and watch webhook-verified settlement move in real time.</p><span class="hero-stamp">TS / 01—03</span></div></section>
+    <nav class="stage-nav" aria-label="Settlement stages"><a href="#stage-01"><span>01</span> Split Configurator</a><a href="#stage-02"><span>02</span> Shares &amp; Links</a><a href="#stage-03"><span>03</span> Settlement Log</a></nav>
+    <section id="stage-01" class="stage stage-builder" aria-labelledby="builderHeading">
+      <div class="stage-index">01</div><div class="stage-intro"><div class="eyebrow">Build the brief</div><h2 id="builderHeading">Split<br /><em>Configurator</em></h2><p>Set the total, choose the payment surface, and make the math visible before anything ships.</p><div class="stage-rule"></div><p class="micro-note">Exact minor-unit allocation<br />Stripe-safe guardrails</p></div>
+      <div class="builder-panel"><div class="panel-topline"><span>New settlement brief</span><span class="mono">LIVE PREVIEW</span></div><div class="presets" role="group" aria-label="Sample scenarios"><span class="preset-label">Sample scenarios</span><button type="button" class="preset-btn" data-preset="usd3">Tokyo / 3-way</button><button type="button" class="preset-btn" data-preset="gbp4">London / 4-way</button><button type="button" class="preset-btn" data-preset="jpy3">Rail / weighted</button></div><div id="formError" class="error-banner hidden" role="alert"></div>
+        <form id="splitForm" novalidate><div class="field field-wide"><label for="title">Booking / itinerary title</label><input id="title" name="title" type="text" value="Tokyo Group Rail &amp; Tour Pass" required /></div><div class="field-grid"><div class="field"><label for="totalamount">Total amount</label><input id="totalamount" name="totalamount" type="number" step="0.01" min="0.01" value="100.00" required /></div><div class="field"><label for="currency">Currency / region</label><select id="currency" name="currency"><option value="usd" selected>USD — US Dollar</option><option value="eur">EUR — Euro</option><option value="gbp">GBP — British Pound</option><option value="jpy">JPY — Japanese Yen</option><option value="sgd">SGD — Singapore Dollar</option><option value="aud">AUD — Australian Dollar</option><option value="cad">CAD — Canadian Dollar</option></select></div></div><div class="field-grid"><div class="field"><label for="deadlineMinutes">Hold window</label><select id="deadlineMinutes" name="deadline_minutes"><option value="30">30 min / Checkout expiry</option><option value="60" selected>60 min / Default</option><option value="180">3 hr / Extended</option><option value="1440">24 hr / Full day</option></select></div><div id="guardrailNote" class="guardrail"></div></div>
+          <div class="field"><label>Payment mode</label><div class="segmented" role="radiogroup" aria-label="Stripe Payment Flow"><label class="mode-option"><input type="radio" name="mode" value="checkout" checked /><span class="mode-card"><b>Checkout Session</b><small>One-time hosted session</small></span></label><label class="mode-option"><input type="radio" name="mode" value="link" /><span class="mode-card"><b>Payment Link</b><small>Reusable shareable link</small></span></label></div><p id="modeMicrocopy" class="field-note"></p></div>
+          <div class="field"><div class="participants-header"><label>Participants &amp; live share preview</label><div style="display:flex;gap:12px;align-items:center;"><label class="toggle-wrap"><input id="includeEmailsToggle" type="checkbox" /><span>Emails</span></label><label class="toggle-wrap"><input id="customWeightsToggle" type="checkbox" /><span>Custom weights</span></label></div></div><div id="participantList" class="participant-list"></div><button id="addParticipantBtn" type="button" class="btn btn-secondary">+ Add participant</button></div><div class="preview-bar tabular"><span>Minor units <strong id="previewTotalMinor">0 cents</strong></span><span id="previewSumCheck">Exact sum: 0.00 USD</span></div><button id="submitBtn" type="submit" class="btn btn-primary"><span id="submitSpinner" class="spinner hidden" aria-hidden="true"></span><span id="submitLabel">Generate participant links</span><span aria-hidden="true">↗</span></button>
+        </form>
       </div>
     </section>
+    <section id="stage-02" class="stage stage-tracker" aria-labelledby="trackerHeading">
+      <div class="stage-index">02</div><div class="stage-intro"><div class="eyebrow">Distribute with intent</div><h2 id="trackerHeading">Participant<br /><em>Shares &amp; Links</em></h2><p>Every participant gets a clear amount, a traceable share ID, and a payment surface built for forwarding.</p><div class="stage-rule"></div><p class="micro-note">Copy once. Re-issue safely.<br />No secret keys in the browser.</p></div>
+      <div class="tracker-panel"><div id="liveAnnouncer" class="sr-only" aria-live="polite"></div><div id="trackerError" class="error-banner hidden" role="alert"></div><div id="trackerEmpty" class="empty-state"><span class="empty-number">02 / —</span><h3>Waiting for a live brief</h3><p>Create a split in stage 01 to generate individual links and begin settlement tracking.</p></div><div id="trackerContent" class="hidden"><div class="booking-head"><div><div class="eyebrow">Active booking</div><h3 id="bookingTitle"></h3><div class="booking-meta"><span>ID <code id="bookingIdText" class="mono"></code></span><span>Total <strong id="bookingTotal" class="tabular"></strong></span><span>Mode <strong id="bookingMode"></strong></span><span>Hold <strong id="deadlineCountdown" class="tabular">--:--</strong></span></div></div><span id="lockPill" class="status-pill pill-pending">OPEN — AWAITING SHARES</span></div><div class="progress-wrap"><div class="progress-labels tabular"><span id="progressLabel">0 / 0 shares paid</span><span id="pollLabel">Auto-polling every 3s</span></div><div id="progressTrack" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="progressFill" class="progress-fill"></div></div></div><div class="tracker-actions"><button id="refreshNowBtn" type="button" class="btn btn-secondary">Refresh now ↻</button></div><div id="shareList" class="share-list"></div><details class="testcards-bar"><summary>Demo test cards / one-click copy</summary><div class="testcards-grid"><button type="button" class="btn btn-secondary copy-card-btn" data-card="4242424242424242">Success / 4242</button><button type="button" class="btn btn-secondary copy-card-btn" data-card="4000000000000002">Decline / 0002</button><button type="button" class="btn btn-secondary copy-card-btn" data-card="4000000000003220">3DS / 3220</button></div></details></div></div>
+    </section>
+    <section id="stage-03" class="stage stage-log" aria-labelledby="logHeading"><div class="stage-index">03</div><div class="stage-intro"><div class="eyebrow">Observe the handoff</div><h2 id="logHeading">Live Webhook<br /><em>Settlement &amp; Log</em></h2><p>Stripe events, guardrails, retries, and the final lock state in one concise operational timeline.</p></div><div class="log-panel"><div class="panel-topline"><span>Event stream</span><span class="live-indicator"><i></i> LIVE</span></div><details class="activity-panel" open><summary>Live event / guardrail activity</summary><ul id="activityList" class="activity-list"><li class="activity-item"><span>Settlement log will appear here after a brief is created.</span><span class="activity-time tabular">--:--:--</span></li></ul></details></div></section>
   </main>
-
   <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </body>
 </html>

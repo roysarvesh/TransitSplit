@@ -68,6 +68,7 @@
   const modeInputs = document.querySelectorAll('input[name="mode"]');
   const modeMicrocopy = document.getElementById("modeMicrocopy");
   const guardrailNote = document.getElementById("guardrailNote");
+  const includeEmailsToggle = document.getElementById("includeEmailsToggle");
   const customWeightsToggle = document.getElementById("customWeightsToggle");
   const participantList = document.getElementById("participantList");
   const addParticipantBtn = document.getElementById("addParticipantBtn");
@@ -78,6 +79,7 @@
   const submitSpinner = document.getElementById("submitSpinner");
   const submitLabel = document.getElementById("submitLabel");
 
+  const trackerError = document.getElementById("trackerError");
   const trackerEmpty = document.getElementById("trackerEmpty");
   const trackerContent = document.getElementById("trackerContent");
   const bookingTitleEl = document.getElementById("bookingTitle");
@@ -88,6 +90,7 @@
   const lockPill = document.getElementById("lockPill");
   const progressLabel = document.getElementById("progressLabel");
   const pollLabel = document.getElementById("pollLabel");
+  const progressTrack = document.getElementById("progressTrack");
   const progressFill = document.getElementById("progressFill");
   const refreshNowBtn = document.getElementById("refreshNowBtn");
   const shareList = document.getElementById("shareList");
@@ -96,9 +99,9 @@
 
   // State
   let participants = [
-    { name: "Alice", weight: 1 },
-    { name: "Bob", weight: 1 },
-    { name: "Charlie", weight: 1 }
+    { name: "Alice", email: "", weight: 1 },
+    { name: "Bob", email: "", weight: 1 },
+    { name: "Charlie", email: "", weight: 1 }
   ];
   let activeBookingId = null;
   let activeExpiresAt = null;
@@ -196,11 +199,15 @@
 
   function renderParticipants() {
     const useWeights = customWeightsToggle.checked;
+    const useEmails = includeEmailsToggle && includeEmailsToggle.checked;
     participantList.innerHTML = "";
 
     participants.forEach((member, idx) => {
       const row = document.createElement("div");
       row.className = `participant-row${useWeights ? " with-weight" : ""}`;
+      if (useEmails) {
+        row.style.gridTemplateColumns = useWeights ? "1fr 1.1fr 84px auto auto" : "1fr 1.1fr auto auto";
+      }
 
       const nameInput = document.createElement("input");
       nameInput.type = "text";
@@ -212,6 +219,18 @@
         participants[idx].name = e.target.value;
       });
       row.appendChild(nameInput);
+
+      if (useEmails) {
+        const emailInput = document.createElement("input");
+        emailInput.type = "email";
+        emailInput.placeholder = "email@example.com (optional)";
+        emailInput.value = member.email || "";
+        emailInput.setAttribute("aria-label", `Participant ${idx + 1} email`);
+        emailInput.addEventListener("input", (e) => {
+          participants[idx].email = e.target.value;
+        });
+        row.appendChild(emailInput);
+      }
 
       if (useWeights) {
         const weightInput = document.createElement("input");
@@ -262,6 +281,21 @@
     formError.classList.add("hidden");
   }
 
+  function showTrackerError(message) {
+    if (!trackerError) {
+      showFormError(message);
+      return;
+    }
+    trackerError.textContent = message;
+    trackerError.classList.remove("hidden");
+  }
+
+  function clearTrackerError() {
+    if (!trackerError) return;
+    trackerError.textContent = "";
+    trackerError.classList.add("hidden");
+  }
+
   function appendActivity(message) {
     const li = document.createElement("li");
     li.className = "activity-item";
@@ -280,6 +314,7 @@
   }
 
   function renderBooking(booking) {
+    clearTrackerError();
     trackerEmpty.classList.add("hidden");
     trackerContent.classList.remove("hidden");
 
@@ -296,6 +331,7 @@
     progressLabel.textContent = `${booking.paidcount} / ${booking.totalshares} shares paid`;
     progressFill.style.width = `${pct}%`;
     progressFill.classList.toggle("complete", Boolean(booking.locked));
+    if (progressTrack) progressTrack.setAttribute("aria-valuenow", String(pct));
 
     if (booking.locked) {
       lockPill.className = "status-pill pill-paid";
@@ -312,7 +348,7 @@
       lockPill.textContent = "ACTION REQUIRED — FAILED SHARE";
     } else {
       lockPill.className = "status-pill pill-pending";
-      lockPill.textContent = "UNLOCKED — AWAITING SHARES";
+      lockPill.textContent = "OPEN — AWAITING SHARES";
     }
 
     // Track transitions for activity log & screen-reader announcements
@@ -358,7 +394,11 @@
 
       const badge = document.createElement("span");
       badge.className = `status-pill ${
-        share.status === "paid" ? "pill-paid" : share.status === "failed" ? "pill-failed" : "pill-pending"
+        share.status === "paid"
+          ? "pill-paid"
+          : (share.status === "failed" || share.status === "expired")
+            ? "pill-failed"
+            : "pill-pending"
       }`;
       badge.textContent = share.status;
 
@@ -381,20 +421,23 @@
       openBtn.href = share.paymenturl;
       openBtn.target = "_blank";
       openBtn.rel = "noopener noreferrer";
-      openBtn.textContent = "Open Checkout";
+      openBtn.textContent = "Open payment link";
 
       actions.appendChild(badge);
       if (share.status !== "paid" && !booking.locked && !booking.expired) {
         const reissueBtn = document.createElement("button");
         reissueBtn.type = "button";
         reissueBtn.className = "btn btn-reissue";
-        reissueBtn.textContent = share.status === "failed" ? "Retry / Re-issue" : "Re-issue Link";
+        reissueBtn.textContent = (share.status === "failed" || share.status === "expired")
+          ? "Retry / Re-issue"
+          : "Re-issue Link";
         reissueBtn.addEventListener("click", async () => {
+          clearTrackerError();
           reissueBtn.disabled = true;
           reissueBtn.textContent = "Re-issuing...";
           try {
             const resp = await fetch(
-              `/api/bookings/${encodeURIComponent(booking.bookingid)}/shares/${encodeURIComponent(share.shareid)}/reissue`,
+              `/api/shares/${encodeURIComponent(share.shareid)}/reissue`,
               { method: "POST" }
             );
             const updated = await resp.json();
@@ -402,7 +445,7 @@
             appendActivity(`Re-issued payment link for ${share.name} (${share.shareid}).`);
             renderBooking(updated);
           } catch (err) {
-            showFormError(err.message);
+            showTrackerError(err.message);
             reissueBtn.disabled = false;
             reissueBtn.textContent = "Retry / Re-issue";
           }
@@ -466,18 +509,20 @@
   amountInput.addEventListener("input", updatePreview);
   currencySelect.addEventListener("change", updateCurrencyAndModeUI);
   modeInputs.forEach((input) => input.addEventListener("change", updateCurrencyAndModeUI));
+  if (includeEmailsToggle) includeEmailsToggle.addEventListener("change", renderParticipants);
   customWeightsToggle.addEventListener("change", renderParticipants);
 
   addParticipantBtn.addEventListener("click", () => {
-    participants.push({ name: `Member ${participants.length + 1}`, weight: 1 });
+    participants.push({ name: `Member ${participants.length + 1}`, email: "", weight: 1 });
     renderParticipants();
   });
 
   refreshNowBtn.addEventListener("click", () => {
     if (!activeBookingId) return;
+    clearTrackerError();
     fetchBooking(activeBookingId, true)
       .then(() => appendActivity("Synced latest status with Stripe."))
-      .catch((err) => showFormError(err.message));
+      .catch((err) => showTrackerError(err.message));
   });
 
   splitForm.addEventListener("submit", async (e) => {
@@ -487,6 +532,7 @@
     const cleanedMembers = participants
       .map((m) => ({
         name: m.name.trim(),
+        email: includeEmailsToggle && includeEmailsToggle.checked ? (m.email || "").trim() : "",
         weight: customWeightsToggle.checked ? Number(m.weight) : 1
       }))
       .filter((m) => m.name.length > 0);

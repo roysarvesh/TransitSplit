@@ -1,3 +1,4 @@
+import json
 import os
 import threading
 import time
@@ -32,14 +33,52 @@ CURRENCY_MIN_MINOR = {
     "cad": 50,
 }
 
-# In-memory storage guarded by a lock for thread-safe webhook/polling access.
+# File-backed + in-memory storage guarded by a lock for thread-safe webhook/polling access.
+STATE_FILE = os.getenv(
+    "TRANSITSPLIT_STATE_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "state.json"),
+)
 _store_lock = threading.Lock()
 BOOKINGS: dict[str, dict] = {}
 PROCESSED_EVENT_IDS: set[str] = set()
 
 
+def _load_state() -> None:
+    if not os.path.exists(STATE_FILE):
+        return
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            BOOKINGS.update(data.get("bookings") or {})
+            PROCESSED_EVENT_IDS.update(data.get("processed_event_ids") or [])
+    except (OSError, ValueError):
+        app.logger.warning("Could not load persisted state file; starting fresh.")
+
+
+def _save_state() -> None:
+    """Persist bookings and processed event IDs atomically (caller holds _store_lock)."""
+    try:
+        os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+        tmp_path = f"{STATE_FILE}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {"bookings": BOOKINGS, "processed_event_ids": list(PROCESSED_EVENT_IDS)},
+                fh,
+            )
+        os.replace(tmp_path, STATE_FILE)
+    except OSError:
+        app.logger.warning("Failed to persist state file.")
+
+
+_load_state()
+
+
 def _is_stripe_configured() -> bool:
-    return bool(STRIPE_SECRET_KEY and STRIPE_SECRET_KEY != "sk_test_replace_me")
+    return bool(
+        STRIPE_SECRET_KEY
+        and STRIPE_SECRET_KEY not in {"sk_test_replace_me", "rk_test_replace_me"}
+    )
 
 
 def _is_webhook_configured() -> bool:
@@ -147,10 +186,23 @@ def _create_stripe_share_payment(
     share_id: str,
     attempt: int = 1,
     deadline_minutes: int = 60,
-) -> tuple[str, str]:
+    member_email: str = "",
+    customer_id: str | None = None,
+) -> tuple[str, str, str | None]:
     metadata = {"bookingid": booking_id, "shareid": share_id, "attempt": str(attempt)}
     item_name = f"{title} - {member_name}"
     idem_base = f"{booking_id}:{share_id}:attempt:{attempt}"
+
+    if member_email and not customer_id:
+        customer = client.v1.customers.create(
+            params={
+                "name": member_name,
+                "email": member_email,
+                "metadata": {"bookingid": booking_id, "shareid": share_id},
+            },
+            options={"idempotency_key": f"{booking_id}:{share_id}:customer"},
+        )
+        customer_id = customer.id
 
     if mode == "checkout":
         params: dict = {
@@ -171,6 +223,10 @@ def _create_stripe_share_payment(
             "metadata": metadata,
             "payment_intent_data": {"metadata": metadata},
         }
+        if customer_id:
+            params["customer"] = customer_id
+        else:
+            params["customer_creation"] = "if_required"
         # Stripe Checkout requires expires_at between 30 minutes and 24 hours from creation.
         if 30 <= deadline_minutes <= 1440:
             params["expires_at"] = int(time.time()) + deadline_minutes * 60
@@ -179,7 +235,7 @@ def _create_stripe_share_payment(
             params=params,
             options={"idempotency_key": f"{idem_base}:checkout"},
         )
-        return session.url, session.id
+        return session.url, session.id, customer_id
 
     price = client.v1.prices.create(
         params={
@@ -189,19 +245,22 @@ def _create_stripe_share_payment(
         },
         options={"idempotency_key": f"{idem_base}:price"},
     )
-    payment_link = client.v1.payment_links.create(
-        params={
-            "line_items": [{"price": price.id, "quantity": 1}],
-            "metadata": metadata,
-            "payment_intent_data": {"metadata": metadata},
-            "after_completion": {
-                "type": "redirect",
-                "redirect": {"url": f"{APP_BASE_URL}/?booking_id={booking_id}"},
-            },
+    link_params: dict = {
+        "line_items": [{"price": price.id, "quantity": 1}],
+        "metadata": metadata,
+        "payment_intent_data": {"metadata": metadata},
+        "after_completion": {
+            "type": "redirect",
+            "redirect": {"url": f"{APP_BASE_URL}/?booking_id={booking_id}"},
         },
+    }
+    if member_email:
+        link_params["customer_creation"] = "always"
+    payment_link = client.v1.payment_links.create(
+        params=link_params,
         options={"idempotency_key": f"{idem_base}:link"},
     )
-    return payment_link.url, payment_link.id
+    return payment_link.url, payment_link.id, customer_id
 
 
 @app.get("/")
@@ -254,15 +313,20 @@ def create_split():
         return jsonify({"error": "members must be a non-empty list"}), 400
 
     members: list[str] = []
+    emails: list[str] = []
     weights: list[Decimal] = []
     for item in raw_members:
         if isinstance(item, dict):
             name = str(item.get("name", "")).strip()
+            email = str(item.get("email", "")).strip()
             raw_weight = item.get("weight", 1)
         else:
             name = str(item).strip()
+            email = ""
             raw_weight = 1
         if name:
+            if email and ("@" not in email or "." not in email.split("@")[-1]):
+                return jsonify({"error": f"Invalid email for member '{name}'"}), 400
             try:
                 weight = Decimal(str(raw_weight))
             except (InvalidOperation, ValueError, TypeError):
@@ -270,6 +334,7 @@ def create_split():
             if weight <= 0:
                 return jsonify({"error": f"Weight for member '{name}' must be positive"}), 400
             members.append(name)
+            emails.append(email)
             weights.append(weight)
     if not members:
         return jsonify({"error": "At least one non-empty member name is required"}), 400
@@ -295,9 +360,11 @@ def create_split():
     shares: list[dict] = []
 
     try:
-        for idx, (member_name, share_cents) in enumerate(zip(members, share_amounts), start=1):
+        for idx, (member_name, member_email, share_cents) in enumerate(
+            zip(members, emails, share_amounts), start=1
+        ):
             share_id = f"sh_{idx}_{uuid.uuid4().hex[:8]}"
-            payment_url, stripe_object_id = _create_stripe_share_payment(
+            payment_url, stripe_object_id, customer_id = _create_stripe_share_payment(
                 client=client,
                 mode=mode,
                 title=title,
@@ -308,11 +375,14 @@ def create_split():
                 share_id=share_id,
                 attempt=1,
                 deadline_minutes=deadline_minutes,
+                member_email=member_email,
             )
             shares.append(
                 {
                     "shareid": share_id,
                     "name": member_name,
+                    "email": member_email,
+                    "customerid": customer_id,
                     "amountcents": share_cents,
                     "amountformatted": _format_minor_units(share_cents, currency),
                     "status": "pending",
@@ -340,9 +410,27 @@ def create_split():
 
     with _store_lock:
         BOOKINGS[booking_id] = booking
+        _save_state()
         payload = _serialize_booking(booking)
 
     return jsonify(payload), 201
+
+
+@app.post("/api/shares/<shareid>/reissue")
+def reissue_share_link_by_share(shareid: str):
+    """Reissue a share using its globally unique share id."""
+    with _store_lock:
+        booking_id = next(
+            (
+                booking["bookingid"]
+                for booking in BOOKINGS.values()
+                if any(share["shareid"] == shareid for share in booking["shares"])
+            ),
+            None,
+        )
+    if not booking_id:
+        return jsonify({"error": "Share not found"}), 404
+    return reissue_share_link(booking_id, shareid)
 
 
 @app.post("/api/bookings/<bookingid>/shares/<shareid>/reissue")
@@ -365,6 +453,8 @@ def reissue_share_link(bookingid: str, shareid: str):
 
         next_attempt = target_share.get("attempts", 1) + 1
         share_name = target_share["name"]
+        share_email = target_share.get("email", "")
+        customer_id = target_share.get("customerid")
         share_cents = target_share["amountcents"]
         mode = booking["mode"]
         title = booking["title"]
@@ -373,7 +463,7 @@ def reissue_share_link(bookingid: str, shareid: str):
 
     try:
         client = _get_stripe_client()
-        payment_url, stripe_object_id = _create_stripe_share_payment(
+        payment_url, stripe_object_id, customer_id = _create_stripe_share_payment(
             client=client,
             mode=mode,
             title=title,
@@ -384,6 +474,8 @@ def reissue_share_link(bookingid: str, shareid: str):
             share_id=shareid,
             attempt=next_attempt,
             deadline_minutes=deadline_minutes,
+            member_email=share_email,
+            customer_id=customer_id,
         )
     except RuntimeError as exc:
         return jsonify({"error": str(exc)}), 503
@@ -396,6 +488,9 @@ def reissue_share_link(bookingid: str, shareid: str):
         target_share["status"] = "pending"
         target_share["paymenturl"] = payment_url
         target_share["stripeobjectid"] = stripe_object_id
+        if customer_id:
+            target_share["customerid"] = customer_id
+        _save_state()
         payload = _serialize_booking(booking)
 
     return jsonify(payload), 200
@@ -437,6 +532,7 @@ def _reconcile_booking_from_stripe(booking: dict) -> None:
             for share in booking["shares"]:
                 if share["shareid"] in updates and share["status"] != "paid":
                     share["status"] = updates[share["shareid"]]
+            _save_state()
 
 
 @app.get("/api/bookings/<bookingid>")
@@ -491,6 +587,15 @@ def stripe_webhook():
         new_status = "paid"
     elif event_type in {"payment_intent.payment_failed", "checkout.session.async_payment_failed"}:
         new_status = "failed"
+    elif event_type == "checkout.session.expired":
+        new_status = "expired"
+
+    event_attempt: int | None = None
+    if metadata.get("attempt") is not None:
+        try:
+            event_attempt = int(metadata["attempt"])
+        except (ValueError, TypeError):
+            event_attempt = None
 
     with _store_lock:
         if event_id in PROCESSED_EVENT_IDS:
@@ -503,9 +608,14 @@ def stripe_webhook():
             if booking:
                 for share in booking["shares"]:
                     if share["shareid"] == share_id:
+                        current_attempt = share.get("attempts", 1)
+                        if event_attempt is not None and event_attempt < current_attempt:
+                            break
                         if share["status"] != "paid":
                             share["status"] = new_status
                         break
+
+        _save_state()
 
     return jsonify({"received": True}), 200
 

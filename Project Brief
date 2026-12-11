@@ -1,0 +1,9 @@
+**TransitSplit — Cross-Border Split Checkout & Payment Links for Overseas Group Bookings**
+
+International travelers and event-goers booking group tours, retreats, or multi-seat passes abroad often lose bookings when one person must pay the full amount upfront and chase co-buyers across currencies.
+
+TransitSplit is an AI-assisted cross-border payment flow built on Stripe Checkout, Payment Links, and webhooks. An overseas organizer enters an event or trip itinerary, guest count, currency, and total amount. Our AI helper splits uneven amounts cleanly, checks currency/country rules, and creates individual Checkout Sessions and Payment Links for each participant with booking and share metadata attached.
+
+As participants pay using test cards in a simulated flow, our backend verifies signed Stripe webhooks against the raw request body, deduplicates event IDs, and updates each share’s status (`pending`, `paid`, or `failed`) rather than trusting redirect URLs alone. A hard settlement rule locks the group reservation only once all shares clear, while flagging failed or unpaid shares before the booking deadline.
+
+By combining Checkout Sessions, Payment Links, and webhook-verified share tracking for international group buyers, TransitSplit reduces upfront payment friction and gives organizers transparent, reliable settlement status.

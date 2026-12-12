@@ -26,12 +26,28 @@ class TransitSplitTests(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = tempfile.TemporaryDirectory()
         ts_app.STATE_FILE = os.path.join(self.tmp_dir.name, "state.json")
+        ts_app.DB_FILE = os.path.join(self.tmp_dir.name, "transitsplit.db")
+        ts_app._init_db()
         ts_app.BOOKINGS.clear()
         ts_app.PROCESSED_EVENT_IDS.clear()
         self.client = ts_app.app.test_client()
 
     def tearDown(self):
         self.tmp_dir.cleanup()
+
+    def _register_and_login(self, name="Demo User", email="demo@example.com", password="password123"):
+        resp = self.client.post("/api/auth/register", json={
+            "name": name,
+            "email": email,
+            "phone": "+15550100",
+            "password": password,
+        })
+        self.assertIn(resp.status_code, (201, 409))
+        if resp.status_code == 409:
+            login_resp = self.client.post("/api/auth/login", json={"email": email, "password": password})
+            self.assertEqual(login_resp.status_code, 200)
+            return login_resp.get_json()["user"]
+        return resp.get_json()["user"]
 
     def test_exact_integer_and_weighted_splits(self):
         self.assertEqual(ts_app.split_integer_cents(10000, 3), [3334, 3333, 3333])
@@ -40,6 +56,7 @@ class TransitSplitTests(unittest.TestCase):
         self.assertEqual(weighted, [15000, 7500, 7500])
 
     def test_minimum_share_guardrail(self):
+        self._register_and_login()
         resp = self.client.post("/api/splits", json={
             "title": "Too Small",
             "totalamount": "0.60",
@@ -51,6 +68,7 @@ class TransitSplitTests(unittest.TestCase):
         self.assertIn("minimum", resp.get_json()["error"].lower())
 
     def test_customer_creation_idempotency_reissue_stale_guard_and_lock(self):
+        self._register_and_login()
         mock_stripe = MagicMock()
         mock_stripe.v1.customers.create.return_value = SimpleNamespace(id="cus_alice_1")
         mock_stripe.v1.checkout.sessions.create.side_effect = [
@@ -97,7 +115,7 @@ class TransitSplitTests(unittest.TestCase):
                 })
                 self.assertEqual(self.client.post("/webhooks/stripe", data=p_exp, headers=h_exp).status_code, 200)
                 mid = self.client.get(f"/api/bookings/{bid}").get_json()
-                self.assertEqual(mid["shares"][0]["status"], "pending")
+                self.assertEqual(mid["shares"][0]["status"], "expired")
                 self.assertEqual(mid["status"], "open")
                 self.assertFalse(mid["locked"])
 
@@ -140,6 +158,7 @@ class TransitSplitTests(unittest.TestCase):
             self.assertTrue(reloaded["locked"])
 
     def test_multiple_splits_currency_allowlist_and_safe_delete(self):
+        self._register_and_login()
         mock_stripe = MagicMock()
         mock_stripe.v1.checkout.sessions.create.side_effect = [
             SimpleNamespace(id="cs_unpaid", url="https://checkout.stripe.com/pay/cs_unpaid"),
@@ -214,8 +233,10 @@ class TransitSplitTests(unittest.TestCase):
         self.assertEqual(price_params["currency"], "sgd")
 
     def test_legacy_unsupported_currency_cannot_create_new_payment_link(self):
+        user = self._register_and_login()
         ts_app.BOOKINGS["bk_legacy"] = {
             "bookingid": "bk_legacy",
+            "userid": user["id"],
             "title": "Legacy rail split",
             "totalamount": "200 JPY",
             "totalcents": 200,
@@ -244,9 +265,12 @@ class TransitSplitTests(unittest.TestCase):
         h = self.client.get("/api/health")
         self.assertEqual(h.status_code, 200)
         self.assertTrue(h.get_json()["ok"])
-        self.assertNotIn(b"sk_test_", self.client.get("/").data)
-        self.assertNotIn(b"rk_test_", self.client.get("/").data)
-        self.assertNotIn(b"whsec_", self.client.get("/").data)
+        html_bytes = self.client.get("/").data
+        self.assertNotIn(b"sk_test_", html_bytes)
+        self.assertNotIn(b"rk_test_", html_bytes)
+        self.assertNotIn(b"whsec_", html_bytes)
+        self.assertNotIn(b"SANDBOX MODE", html_bytes)
+        self.assertNotIn(b"Stripe &amp; Webhooks Ready", html_bytes)
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         for rel in ["templates/index.html", "static/styles.css", "static/app.js"]:
             with open(os.path.join(root, rel), encoding="utf-8") as fh:
@@ -254,8 +278,11 @@ class TransitSplitTests(unittest.TestCase):
             self.assertNotIn("sk_test_", txt)
             self.assertNotIn("rk_test_", txt)
             self.assertNotIn("whsec_", txt)
+            if rel == "templates/index.html":
+                self.assertNotIn("sandbox", txt.lower())
 
     def test_bad_numeric_values_and_delete_guard(self):
+        self._register_and_login()
         for amount in ("NaN", "Infinity", "0.001"):
             response = self.client.post("/api/splits", json={
                 "title": "Invalid amount", "totalamount": amount,
@@ -268,6 +295,7 @@ class TransitSplitTests(unittest.TestCase):
             ts_app._to_minor_units("1.5", "jpy")
 
     def test_api_does_not_return_internal_stripe_ids_or_customer_ids(self):
+        self._register_and_login()
         mock_stripe = MagicMock()
         mock_stripe.v1.customers.create.return_value = SimpleNamespace(id="cus_private")
         mock_stripe.v1.checkout.sessions.create.return_value = SimpleNamespace(
@@ -282,6 +310,449 @@ class TransitSplitTests(unittest.TestCase):
         payload = json.dumps(response.get_json())
         self.assertNotIn("cus_private", payload)
         self.assertNotIn("cs_private", payload)
+
+    def test_auth_register_login_me_logout_and_scoping(self):
+        r_reg = self.client.post("/api/auth/register", json={
+            "name": "Alice",
+            "email": "alice@example.com",
+            "phone": "+15550101",
+            "password": "secret123",
+        })
+        self.assertEqual(r_reg.status_code, 201)
+        self.assertEqual(r_reg.get_json()["user"]["email"], "alice@example.com")
+
+        r_me = self.client.get("/api/auth/me")
+        self.assertEqual(r_me.get_json()["user"]["name"], "Alice")
+
+        mock_stripe = MagicMock()
+        mock_stripe.v1.checkout.sessions.create.return_value = SimpleNamespace(
+            id="cs_scoped", url="https://checkout.stripe.com/pay/cs_scoped"
+        )
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_split = self.client.post("/api/splits", json={
+                "title": "Alice Private Split",
+                "totalamount": "40.00",
+                "currency": "usd",
+                "members": ["Alice"],
+            })
+        self.assertEqual(r_split.status_code, 201)
+        bid = r_split.get_json()["bookingid"]
+
+        # Logout -> guest gets 401 on protected routes
+        self.assertEqual(self.client.post("/api/auth/logout").status_code, 200)
+        self.assertIsNone(self.client.get("/api/auth/me").get_json()["user"])
+        self.assertEqual(self.client.get(f"/api/bookings/{bid}").status_code, 401)
+        self.assertEqual(self.client.get("/api/bookings").status_code, 401)
+        self.assertEqual(self.client.post("/api/splits", json={}).status_code, 401)
+        self.assertEqual(self.client.post("/api/agents/parse-split", json={"prompt": "x"}).status_code, 401)
+        self.assertEqual(self.client.post("/api/agents/plan-settlement", json={}).status_code, 401)
+
+        # Different user gets 403 on Alice's booking
+        self._register_and_login(name="Bob", email="bob@example.com", password="secret123")
+        self.assertEqual(self.client.get(f"/api/bookings/{bid}").status_code, 403)
+        self.assertEqual(self.client.post("/api/auth/logout").status_code, 200)
+
+        # Login as Alice restores access
+        r_login = self.client.post("/api/auth/login", json={
+            "email": "alice@example.com",
+            "password": "secret123",
+        })
+        self.assertEqual(r_login.status_code, 200)
+        self.assertEqual(self.client.get(f"/api/bookings/{bid}").status_code, 200)
+
+    def test_agents_parse_split_and_nudge(self):
+        self._register_and_login()
+        with patch.object(ts_app, "OPENAI_API_KEY", ""), patch.object(ts_app, "GEMINI_API_KEY", ""):
+            r_parse = self.client.post("/api/agents/parse-split", json={
+                "prompt": "Split 240 USD family plan between Alice, Bob, and Charlie; Alice pays 50%"
+            })
+        self.assertEqual(r_parse.status_code, 200)
+        parsed = r_parse.get_json()
+        self.assertEqual(parsed["currency"], "usd")
+        self.assertEqual(parsed["amount"], "240")
+        self.assertEqual(len(parsed["participants"]), 3)
+        self.assertEqual(parsed["participants"][0]["weight"], 50.0)
+
+        # Agent 2: draft settlement guard
+        r_guard_draft = self.client.post("/api/agents/plan-settlement", json={
+            "title": parsed["title"],
+            "totalamount": parsed["amount"],
+            "currency": parsed["currency"],
+            "mode": "checkout",
+            "members": parsed["participants"],
+        })
+        self.assertEqual(r_guard_draft.status_code, 200)
+        self.assertEqual(r_guard_draft.get_json()["recommended_mode"], "checkout")
+
+        mock_stripe = MagicMock()
+        mock_stripe.v1.checkout.sessions.create.side_effect = [
+            SimpleNamespace(id="cs_n1", url="https://checkout.stripe.com/pay/n1"),
+            SimpleNamespace(id="cs_n2", url="https://checkout.stripe.com/pay/n2"),
+        ]
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_split = self.client.post("/api/splits", json={
+                "title": "Nudge Trip",
+                "totalamount": "100.00",
+                "currency": "usd",
+                "members": ["Alice", "Bob"],
+            })
+        bid = r_split.get_json()["bookingid"]
+        s2 = r_split.get_json()["shares"][1]["shareid"]
+
+        secret = "whsec_nudge_test"
+        with patch.object(ts_app, "STRIPE_WEBHOOK_SECRET", secret):
+            p_fail, h_fail = _signed_webhook(secret, "evt_n_fail", "payment_intent.payment_failed", {
+                "metadata": {"bookingid": bid, "shareid": s2, "attempt": "1"}
+            })
+            self.client.post("/webhooks/stripe", data=p_fail, headers=h_fail)
+
+        # Agent 2 on active booking detects failed share & delete eligibility
+        r_guard_active = self.client.post("/api/agents/plan-settlement", json={"bookingid": bid})
+        self.assertEqual(r_guard_active.status_code, 200)
+        guard_data = r_guard_active.get_json()
+        self.assertTrue(guard_data["delete_eligible"])
+        self.assertEqual(len(guard_data["reissue_candidates"]), 1)
+
+        r_nudge = self.client.post(f"/api/agents/nudge/{bid}")
+        self.assertEqual(r_nudge.status_code, 200)
+        nudge_data = r_nudge.get_json()
+        self.assertEqual(len(nudge_data["nudges"]), 2)
+        self.assertTrue(any("Re-issue failed link for Bob" in rec for rec in nudge_data["recommendations"]))
+
+    def test_edit_split_supersedes_old_links_and_refund_unlocks(self):
+        self._register_and_login()
+        mock_stripe = MagicMock()
+        mock_stripe.v1.checkout.sessions.create.side_effect = [
+            SimpleNamespace(id="cs_e1", url="https://checkout.stripe.com/pay/e1"),
+            SimpleNamespace(id="cs_e2", url="https://checkout.stripe.com/pay/e2"),
+            SimpleNamespace(id="cs_e3", url="https://checkout.stripe.com/pay/e3"),
+            SimpleNamespace(id="cs_e4", url="https://checkout.stripe.com/pay/e4"),
+        ]
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_create = self.client.post("/api/splits", json={
+                "title": "Original Trip",
+                "totalamount": "100.00",
+                "currency": "usd",
+                "members": ["Alice", "Bob"],
+            })
+            self.assertEqual(r_create.status_code, 201)
+            orig = r_create.get_json()
+            bid = orig["bookingid"]
+            old_s1 = orig["shares"][0]["shareid"]
+
+            # Edit while paidcount == 0
+            r_edit = self.client.patch(f"/api/bookings/{bid}", json={
+                "title": "Edited Trip",
+                "totalamount": "120.00",
+                "currency": "eur",
+                "mode": "checkout",
+                "members": ["Alice", "Charlie"],
+            })
+            self.assertEqual(r_edit.status_code, 200)
+            edited = r_edit.get_json()
+            self.assertEqual(edited["title"], "Edited Trip")
+            self.assertEqual(edited["totalcents"], 12000)
+            new_s1, new_s2 = edited["shares"][0]["shareid"], edited["shares"][1]["shareid"]
+
+        secret = "whsec_edit_test"
+        with patch.object(ts_app, "STRIPE_WEBHOOK_SECRET", secret):
+            # Late webhook for superseded old_s1 is ignored
+            p_old, h_old = _signed_webhook(secret, "evt_old_1", "checkout.session.completed", {
+                "payment_status": "paid",
+                "metadata": {"bookingid": bid, "shareid": old_s1, "attempt": "1"},
+            })
+            self.client.post("/webhooks/stripe", data=p_old, headers=h_old)
+            self.assertEqual(self.client.get(f"/api/bookings/{bid}").get_json()["paidcount"], 0)
+
+            # Pay both new shares -> locked
+            for idx, sid in enumerate([new_s1, new_s2], start=1):
+                p_ok, h_ok = _signed_webhook(secret, f"evt_new_{idx}", "checkout.session.completed", {
+                    "payment_status": "paid",
+                    "metadata": {"bookingid": bid, "shareid": sid, "attempt": "1"},
+                })
+                self.client.post("/webhooks/stripe", data=p_ok, headers=h_ok)
+
+            self.assertTrue(self.client.get(f"/api/bookings/{bid}").get_json()["locked"])
+
+            # Edit rejected with 409 once paidcount > 0
+            r_edit_locked = self.client.patch(f"/api/bookings/{bid}", json={
+                "title": "Blocked", "totalamount": "50.00", "currency": "usd", "members": ["Alice"],
+            })
+            self.assertEqual(r_edit_locked.status_code, 409)
+
+            # Refund webhook unlocks booking
+            p_ref, h_ref = _signed_webhook(secret, "evt_ref_1", "charge.refunded", {
+                "metadata": {"bookingid": bid, "shareid": new_s1, "attempt": "1"},
+            })
+            self.client.post("/webhooks/stripe", data=p_ref, headers=h_ref)
+            after_ref = self.client.get(f"/api/bookings/{bid}").get_json()
+            self.assertFalse(after_ref["locked"])
+            self.assertEqual(after_ref["shares"][0]["status"], "refunded")
+
+    def test_payment_link_deactivation_on_reissue_edit_and_delete(self):
+        self._register_and_login()
+        mock_stripe = MagicMock()
+        mock_stripe.v1.prices.create.side_effect = [
+            SimpleNamespace(id="price_1"),
+            SimpleNamespace(id="price_2"),
+            SimpleNamespace(id="price_3"),
+        ]
+        mock_stripe.v1.payment_links.create.side_effect = [
+            SimpleNamespace(id="plink_1", url="https://buy.stripe.com/test_1"),
+            SimpleNamespace(id="plink_2", url="https://buy.stripe.com/test_2"),
+            SimpleNamespace(id="plink_3", url="https://buy.stripe.com/test_3"),
+        ]
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_create = self.client.post("/api/splits", json={
+                "title": "Link Deactivation",
+                "totalamount": "40.00",
+                "currency": "usd",
+                "mode": "link",
+                "members": ["Alice"],
+            })
+            self.assertEqual(r_create.status_code, 201)
+            created = r_create.get_json()
+            bid = created["bookingid"]
+            sid = created["shares"][0]["shareid"]
+            self.assertIn("client_reference_id=", created["shares"][0]["paymenturl"])
+            self.assertNotIn("plink_1", json.dumps(created))
+
+            # Re-issue deactivates plink_1
+            r_reissue = self.client.post(f"/api/shares/{sid}/reissue")
+            self.assertEqual(r_reissue.status_code, 200)
+            mock_stripe.v1.payment_links.update.assert_any_call("plink_1", params={"active": False})
+
+            # Edit deactivates plink_2
+            r_edit = self.client.patch(f"/api/bookings/{bid}", json={
+                "title": "Edited Link",
+                "totalamount": "50.00",
+                "currency": "usd",
+                "mode": "link",
+                "members": ["Alice"],
+            })
+            self.assertEqual(r_edit.status_code, 200)
+            mock_stripe.v1.payment_links.update.assert_any_call("plink_2", params={"active": False})
+
+            # Delete deactivates plink_3
+            r_del = self.client.delete(f"/api/bookings/{bid}")
+            self.assertEqual(r_del.status_code, 200)
+            mock_stripe.v1.payment_links.update.assert_any_call("plink_3", params={"active": False})
+
+    def test_manual_capture_holds_capture_cancel_and_customer_credit(self):
+        self._register_and_login()
+        mock_stripe = MagicMock()
+        mock_stripe.v1.checkout.sessions.create.side_effect = [
+            SimpleNamespace(id="cs_m1", url="https://checkout.stripe.com/pay/m1"),
+            SimpleNamespace(id="cs_m2", url="https://checkout.stripe.com/pay/m2"),
+        ]
+        mock_stripe.v1.customers.create.return_value = SimpleNamespace(id="cus_credit_1")
+        mock_stripe.v1.customers.balance_transactions.create.return_value = SimpleNamespace(id="cbtxn_private_1")
+
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_create = self.client.post("/api/splits", json={
+                "title": "Manual Hold Villa",
+                "totalamount": "100.00",
+                "currency": "usd",
+                "mode": "checkout",
+                "manual_capture": True,
+                "members": ["Alice", "Bob"],
+            })
+            self.assertEqual(r_create.status_code, 201)
+            created = r_create.get_json()
+            self.assertEqual(created["capture_method"], "manual")
+            bid = created["bookingid"]
+            s1, s2 = created["shares"][0]["shareid"], created["shares"][1]["shareid"]
+
+            # Verify client_reference_id & manual capture_method passed to Checkout
+            session_params = mock_stripe.v1.checkout.sessions.create.call_args_list[0].kwargs["params"]
+            self.assertEqual(session_params["payment_intent_data"]["capture_method"], "manual")
+            self.assertEqual(session_params["client_reference_id"], f"{bid}:{s1}:attempt:1")
+
+            secret = "whsec_manual_test"
+            with patch.object(ts_app, "STRIPE_WEBHOOK_SECRET", secret):
+                # Authorize both shares via amount_capturable_updated + client_reference_id fallback
+                for idx, (sid, pi_id) in enumerate([(s1, "pi_hold_1"), (s2, "pi_hold_2")], start=1):
+                    p_auth, h_auth = _signed_webhook(secret, f"evt_auth_{idx}", "payment_intent.amount_capturable_updated", {
+                        "id": pi_id,
+                        "client_reference_id": f"{bid}:{sid}:attempt:1",
+                        "metadata": {},
+                    })
+                    self.assertEqual(self.client.post("/webhooks/stripe", data=p_auth, headers=h_auth).status_code, 200)
+
+                mid = self.client.get(f"/api/bookings/{bid}").get_json()
+                self.assertEqual(mid["authorizedcount"], 2)
+                self.assertFalse(mid["locked"])
+
+                # Capture holds -> transitions to paid & locked
+                r_cap = self.client.post(f"/api/bookings/{bid}/capture")
+                self.assertEqual(r_cap.status_code, 200)
+                captured = r_cap.get_json()
+                self.assertTrue(captured["locked"])
+                self.assertEqual(captured["paidcount"], 2)
+                mock_stripe.v1.payment_intents.capture.assert_any_call(
+                    "pi_hold_1", options={"idempotency_key": f"{bid}:{s1}:capture:1"}
+                )
+
+            # Customer balance credit on Share 1
+            r_credit = self.client.post(f"/api/bookings/{bid}/shares/{s1}/credit", json={
+                "amount": "10.00",
+                "reason": "Group rate discount",
+            })
+            self.assertEqual(r_credit.status_code, 200)
+            credited_json = r_credit.get_json()
+            self.assertEqual(credited_json["shares"][0]["creditedcents"], 1000)
+            self.assertEqual(credited_json["shares"][0]["creditedformatted"], "10.00 USD")
+            self.assertNotIn("cbtxn_private_1", json.dumps(credited_json))
+            self.assertNotIn("cus_credit_1", json.dumps(credited_json))
+            mock_stripe.v1.customers.balance_transactions.create.assert_called_once()
+            bal_params = mock_stripe.v1.customers.balance_transactions.create.call_args.kwargs["params"]
+            self.assertEqual(bal_params["amount"], -1000)
+
+    def test_manual_cancel_holds_and_async_webhooks(self):
+        self._register_and_login()
+        mock_stripe = MagicMock()
+        mock_stripe.v1.checkout.sessions.create.side_effect = [
+            SimpleNamespace(id="cs_c1", url="https://checkout.stripe.com/pay/c1"),
+            SimpleNamespace(id="cs_c2", url="https://checkout.stripe.com/pay/c2"),
+        ]
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_create = self.client.post("/api/splits", json={
+                "title": "Cancel Holds Test",
+                "totalamount": "80.00",
+                "currency": "eur",
+                "mode": "checkout",
+                "manual_capture": True,
+                "members": ["Alice", "Bob"],
+            })
+            bid = r_create.get_json()["bookingid"]
+            s1, s2 = r_create.get_json()["shares"][0]["shareid"], r_create.get_json()["shares"][1]["shareid"]
+
+            secret = "whsec_async_test"
+            with patch.object(ts_app, "STRIPE_WEBHOOK_SECRET", secret):
+                p_auth, h_auth = _signed_webhook(secret, "evt_ca_1", "payment_intent.amount_capturable_updated", {
+                    "id": "pi_cancel_1",
+                    "metadata": {"booking_id": bid, "share_id": s1, "attempt_ref": f"{s1}:attempt:1"},
+                })
+                self.client.post("/webhooks/stripe", data=p_auth, headers=h_auth)
+
+                r_cancel = self.client.post(f"/api/bookings/{bid}/cancel-holds")
+                self.assertEqual(r_cancel.status_code, 200)
+                self.assertEqual(r_cancel.get_json()["shares"][0]["status"], "canceled")
+                mock_stripe.v1.payment_intents.cancel.assert_called_once()
+
+                # Async payment failed & succeeded on Share 2
+                p_af, h_af = _signed_webhook(secret, "evt_af_1", "checkout.session.async_payment_failed", {
+                    "metadata": {"booking_id": bid, "share_id": s2, "attempt_ref": f"{s2}:attempt:1"},
+                })
+                self.client.post("/webhooks/stripe", data=p_af, headers=h_af)
+                self.assertEqual(self.client.get(f"/api/bookings/{bid}").get_json()["shares"][1]["status"], "failed")
+
+                p_as, h_as = _signed_webhook(secret, "evt_as_1", "checkout.session.async_payment_succeeded", {
+                    "metadata": {"booking_id": bid, "share_id": s2, "attempt_ref": f"{s2}:attempt:1"},
+                })
+                self.client.post("/webhooks/stripe", data=p_as, headers=h_as)
+                self.assertEqual(self.client.get(f"/api/bookings/{bid}").get_json()["shares"][1]["status"], "paid")
+
+    def test_parse_split_extracts_emails(self):
+        self._register_and_login()
+        with patch.object(ts_app, "OPENAI_API_KEY", ""), patch.object(ts_app, "GEMINI_API_KEY", ""):
+            resp = self.client.post("/api/agents/parse-split", json={
+                "prompt": "Split 300 EUR villa between Alice (alice@example.com), Bob <bob@example.com> and Charlie"
+            })
+        self.assertEqual(resp.status_code, 200)
+        parsed = resp.get_json()
+        self.assertEqual(parsed["amount"], "300")
+        self.assertEqual(parsed["currency"], "eur")
+        self.assertEqual(len(parsed["participants"]), 3)
+        by_name = {p["name"]: p for p in parsed["participants"]}
+        self.assertEqual(by_name["Alice"]["email"], "alice@example.com")
+        self.assertEqual(by_name["Bob"]["email"], "bob@example.com")
+        self.assertEqual(by_name["Charlie"]["email"], "")
+
+    def test_remind_share_fallback_and_remind_all(self):
+        # Unauthenticated remind rejected with 401
+        self.assertEqual(self.client.post("/api/shares/sh_x/remind").status_code, 401)
+
+        self._register_and_login()
+        mock_stripe = MagicMock()
+        mock_stripe.v1.customers.create.return_value = SimpleNamespace(id="cus_r1")
+        mock_stripe.v1.checkout.sessions.create.side_effect = [
+            SimpleNamespace(id="cs_r1", url="https://checkout.stripe.com/pay/r1"),
+            SimpleNamespace(id="cs_r2", url="https://checkout.stripe.com/pay/r2"),
+        ]
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_split = self.client.post("/api/splits", json={
+                "title": "Remind Villa",
+                "totalamount": "100.00",
+                "currency": "usd",
+                "members": [{"name": "Alice", "email": "alice@example.com"}, {"name": "Bob"}],
+            })
+        self.assertEqual(r_split.status_code, 201)
+        booking = r_split.get_json()
+        bid = booking["bookingid"]
+        s1, s2 = booking["shares"][0]["shareid"], booking["shares"][1]["shareid"]
+
+        with patch.object(ts_app, "SMTP_HOST", ""), patch.object(ts_app, "SMTP_PASS", "supersecret"):
+            r1 = self.client.post(f"/api/shares/{s1}/remind")
+            self.assertEqual(r1.status_code, 200)
+            d1 = r1.get_json()
+            self.assertEqual(d1["status"], "fallback")
+            self.assertTrue(d1["mailto_url"].startswith("mailto:alice@example.com?subject="))
+            self.assertIn("50.00", d1["mailto_url"])
+            self.assertIn("checkout.stripe.com", d1["mailto_url"])
+            self.assertNotIn("supersecret", json.dumps(d1))
+
+            # s2 has no email -> 400
+            self.assertEqual(self.client.post(f"/api/shares/{s2}/remind").status_code, 400)
+            # With inline email -> 200
+            r2 = self.client.post(f"/api/shares/{s2}/remind", json={"email": "bob@example.com"})
+            self.assertEqual(r2.status_code, 200)
+
+            # remind-all sends to both
+            r_all = self.client.post(f"/api/bookings/{bid}/remind-all")
+            self.assertEqual(r_all.status_code, 200)
+            d_all = r_all.get_json()
+            self.assertEqual(len(d_all["results"]), 2)
+            self.assertTrue(any("Reminder" in a["message"] for a in d_all["booking"]["activity"]))
+            self.assertNotIn("supersecret", json.dumps(d_all))
+
+        # Paid share cannot be reminded -> 409
+        secret = "whsec_rem_test"
+        with patch.object(ts_app, "STRIPE_WEBHOOK_SECRET", secret):
+            p_ok, h_ok = _signed_webhook(secret, "evt_rem_paid", "checkout.session.completed", {
+                "payment_status": "paid",
+                "metadata": {"bookingid": bid, "shareid": s1, "attempt": "1"},
+            })
+            self.client.post("/webhooks/stripe", data=p_ok, headers=h_ok)
+        self.assertEqual(self.client.post(f"/api/shares/{s1}/remind").status_code, 409)
+
+    def test_remind_sends_via_smtp_when_configured(self):
+        self._register_and_login()
+        mock_stripe = MagicMock()
+        mock_stripe.v1.customers.create.return_value = SimpleNamespace(id="cus_smtp")
+        mock_stripe.v1.checkout.sessions.create.return_value = SimpleNamespace(
+            id="cs_smtp", url="https://checkout.stripe.com/pay/smtp"
+        )
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_split = self.client.post("/api/splits", json={
+                "title": "SMTP Test",
+                "totalamount": "50.00",
+                "currency": "usd",
+                "members": [{"name": "Alice", "email": "alice@example.com"}],
+            })
+        s1 = r_split.get_json()["shares"][0]["shareid"]
+
+        with patch.object(ts_app, "SMTP_HOST", "smtp.test"), \
+             patch.object(ts_app, "SMTP_PORT", 587), \
+             patch.object(ts_app, "SMTP_USER", "noreply@test"), \
+             patch.object(ts_app, "SMTP_PASS", "pass"), \
+             patch.object(ts_app, "SMTP_FROM", "noreply@test"), \
+             patch("app.smtplib.SMTP") as mock_smtp:
+            smtp_inst = mock_smtp.return_value.__enter__.return_value
+            resp = self.client.post(f"/api/shares/{s1}/remind")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json()["status"], "sent")
+            smtp_inst.send_message.assert_called_once()
 
 
 if __name__ == "__main__":

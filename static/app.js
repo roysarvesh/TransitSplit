@@ -66,6 +66,7 @@
   const modeInputs = document.querySelectorAll('input[name="mode"]');
   const modeMicrocopy = document.getElementById("modeMicrocopy");
   const guardrailNote = document.getElementById("guardrailNote");
+  const manualCaptureToggle = document.getElementById("manualCaptureToggle");
   const includeEmailsToggle = document.getElementById("includeEmailsToggle");
   const customWeightsToggle = document.getElementById("customWeightsToggle");
   const participantList = document.getElementById("participantList");
@@ -90,6 +91,11 @@
   const progressTrack = document.getElementById("progressTrack");
   const progressFill = document.getElementById("progressFill");
   const refreshNowBtn = document.getElementById("refreshNowBtn");
+  const captureHoldsBtn = document.getElementById("captureHoldsBtn");
+  const cancelHoldsBtn = document.getElementById("cancelHoldsBtn");
+  const editSplitBtn = document.getElementById("editSplitBtn");
+  const cancelEditBtn = document.getElementById("cancelEditBtn");
+  const editLockNote = document.getElementById("editLockNote");
   const savedSplitsSelect = document.getElementById("savedSplitsSelect");
   const deleteSplitBtn = document.getElementById("deleteSplitBtn");
   const shareList = document.getElementById("shareList");
@@ -105,6 +111,8 @@
     { name: "Charlie", email: "", weight: 1 }
   ];
   let activeBookingId = null;
+  let currentBookingData = null;
+  let editingBookingId = null;
   let pollTimer = null;
   let previousShareStatuses = {};
   let previousLocked = null;
@@ -317,16 +325,28 @@
 
   function renderBooking(booking) {
     clearTrackerError();
+    currentBookingData = booking;
     trackerEmpty.classList.add("hidden");
+    if (editSplitBtn) editSplitBtn.classList.toggle("hidden", booking.paidcount > 0);
+    if (editLockNote) editLockNote.classList.toggle("hidden", booking.paidcount === 0);
+    runSettlementGuard(booking.bookingid);
     trackerContent.classList.remove("hidden");
 
     bookingTitleEl.textContent = booking.title;
     bookingIdEl.textContent = booking.bookingid;
     bookingTotalEl.textContent = booking.totalamount;
-    bookingModeEl.textContent = booking.mode === "checkout" ? "Checkout Session" : "Payment Link";
+    const modeLabel = booking.mode === "checkout" ? "Checkout Session" : "Payment Link";
+    bookingModeEl.textContent = booking.capture_method === "manual" ? `${modeLabel} (Hold & Capture)` : modeLabel;
     activeBookingId = booking.bookingid;
-    deleteSplitBtn.hidden = booking.paidcount !== 0;
-    deleteSplitBtn.disabled = booking.paidcount !== 0;
+
+    const canDelete = booking.paidcount === 0;
+    deleteSplitBtn.classList.toggle("hidden", !canDelete);
+    deleteSplitBtn.hidden = !canDelete;
+    deleteSplitBtn.disabled = !canDelete;
+
+    const showHoldsActions = booking.capture_method === "manual" && (booking.authorizedcount || 0) > 0;
+    if (captureHoldsBtn) captureHoldsBtn.classList.toggle("hidden", !showHoldsActions);
+    if (cancelHoldsBtn) cancelHoldsBtn.classList.toggle("hidden", !(showHoldsActions && booking.paidcount === 0));
 
     const pct = booking.totalshares > 0
       ? Math.round((booking.paidcount / booking.totalshares) * 100)
@@ -380,7 +400,9 @@
       const subEl = document.createElement("span");
       subEl.className = "share-sub mono";
       const attemptsSuffix = share.attempts && share.attempts > 1 ? ` • Attempt #${share.attempts}` : "";
-      subEl.textContent = `${share.shareid}${attemptsSuffix}`;
+      const creditSuffix = share.creditedcents && share.creditedcents > 0 ? ` • Credited ${share.creditedformatted}` : "";
+      const remindedSuffix = share.reminder_count && share.reminder_count > 0 ? ` • Reminded ${share.reminder_count}x` : "";
+      subEl.textContent = `${share.shareid}${attemptsSuffix}${creditSuffix}${remindedSuffix}`;
 
       main.appendChild(nameEl);
       main.appendChild(subEl);
@@ -420,6 +442,62 @@
       openBtn.textContent = "Open payment link";
 
       actions.appendChild(badge);
+      if (share.status === "paid") {
+        const creditBtn = document.createElement("button");
+        creditBtn.type = "button";
+        creditBtn.className = "btn btn-secondary";
+        creditBtn.textContent = "Issue Credit";
+        creditBtn.addEventListener("click", async () => {
+          const defaultAmt = "5.00";
+          const raw = window.prompt(
+            `Enter customer balance credit amount (${(booking.currency || "usd").toUpperCase()}):`,
+            defaultAmt
+          );
+          if (raw === null) return;
+          const amount = raw.trim();
+          if (!amount) return;
+          clearTrackerError();
+          creditBtn.disabled = true;
+          creditBtn.textContent = "Crediting...";
+          try {
+            const resp = await fetch(
+              `/api/bookings/${encodeURIComponent(booking.bookingid)}/shares/${encodeURIComponent(share.shareid)}/credit`,
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ amount })
+              }
+            );
+            const updated = await resp.json();
+            if (!resp.ok) throw new Error(updated.error || "Failed to apply customer credit");
+            appendActivity(`Applied balance credit for ${share.name}.`);
+            renderBooking(updated);
+          } catch (err) {
+            showTrackerError(err.message);
+            creditBtn.disabled = false;
+            creditBtn.textContent = "Issue Credit";
+          }
+        });
+        actions.appendChild(creditBtn);
+      }
+      if (share.status !== "paid") {
+        const remindStatus = document.createElement("span");
+        remindStatus.className = "reminder-status";
+        remindStatus.setAttribute("aria-live", "polite");
+
+        const remindBtn = document.createElement("button");
+        remindBtn.type = "button";
+        remindBtn.className = "btn btn-secondary";
+        remindBtn.textContent = "Send Reminder";
+        if (!share.email) {
+          remindBtn.title = "Add an email to send a reminder";
+        }
+        remindBtn.addEventListener("click", () => {
+          sendShareReminder(share.shareid, share.name, share.email, remindStatus, remindBtn);
+        });
+        actions.appendChild(remindBtn);
+        actions.appendChild(remindStatus);
+      }
       if (share.status !== "paid" && !booking.locked) {
         const reissueBtn = document.createElement("button");
         reissueBtn.type = "button";
@@ -522,23 +600,64 @@
     }, 3000);
   }
 
+  function applyPreset(key) {
+    const preset = PRESETS[key];
+    if (!preset) return;
+    titleInput.value = preset.title;
+    amountInput.value = preset.totalamount;
+    currencySelect.value = preset.currency;
+    const modeRadio = document.querySelector(`input[name="mode"][value="${preset.mode}"]`);
+    if (modeRadio) modeRadio.checked = true;
+    participants = preset.members.map((m) => ({ email: "", ...m }));
+    const hasCustom = participants.some((m) => m.weight !== participants[0].weight);
+    customWeightsToggle.checked = hasCustom;
+    clearFormError();
+    updateCurrencyAndModeUI();
+    renderParticipants();
+  }
+
+  async function sendShareReminder(shareId, memberName, existingEmail, statusEl, triggerBtn) {
+    let emailToSend = (existingEmail || "").trim();
+    let payload = {};
+    if (!emailToSend) {
+      const entered = window.prompt(`Email address for ${memberName}:`);
+      if (entered === null) return;
+      emailToSend = entered.trim();
+      if (!emailToSend) return;
+      payload = { email: emailToSend };
+    }
+    clearTrackerError();
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const resp = await fetch(`/api/shares/${encodeURIComponent(shareId)}/remind`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || "Failed to send reminder");
+      if (data.status === "fallback" && data.mailto_url) {
+        window.location.href = data.mailto_url;
+        if (statusEl) statusEl.textContent = "Draft opened";
+      } else if (statusEl) {
+        statusEl.textContent = "Reminder sent";
+      }
+      if (statusEl) statusEl.classList.add("show");
+      appendActivity(`Reminder ${data.status === "sent" ? "emailed" : "drafted"} for ${memberName}.`);
+      setTimeout(() => {
+        if (statusEl) statusEl.classList.remove("show");
+        if (activeBookingId) fetchBooking(activeBookingId).catch(() => {});
+      }, 1800);
+    } catch (err) {
+      showTrackerError(err.message);
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
   // Event Listeners
-  document.querySelectorAll(".preset-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const preset = PRESETS[btn.dataset.preset];
-      if (!preset) return;
-      titleInput.value = preset.title;
-      amountInput.value = preset.totalamount;
-      currencySelect.value = preset.currency;
-      const modeRadio = document.querySelector(`input[name="mode"][value="${preset.mode}"]`);
-      if (modeRadio) modeRadio.checked = true;
-      participants = preset.members.map((m) => ({ ...m }));
-      const hasCustom = participants.some((m) => m.weight !== participants[0].weight);
-      customWeightsToggle.checked = hasCustom;
-      clearFormError();
-      updateCurrencyAndModeUI();
-      renderParticipants();
-    });
+  document.querySelectorAll(".builder-panel .preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
   });
 
   amountInput.addEventListener("input", updatePreview);
@@ -616,6 +735,14 @@
       } else {
         trackerContent.classList.add("hidden");
         trackerEmpty.classList.remove("hidden");
+        splitForm.reset();
+        participants = [
+          { name: "Alice", email: "", weight: 1 },
+          { name: "Bob", email: "", weight: 1 },
+          { name: "Charlie", email: "", weight: 1 }
+        ];
+        updateCurrencyAndModeUI();
+        renderParticipants();
       }
     } catch (err) {
       let message = err.message;
@@ -624,10 +751,91 @@
       } catch (refreshError) {
         message = `${message}. Could not refresh split status: ${refreshError.message}`;
       }
-      if (!deleteSplitBtn.hidden) deleteSplitBtn.disabled = false;
+      if (!deleteSplitBtn.classList.contains("hidden")) deleteSplitBtn.disabled = false;
       showTrackerError(message);
     }
   });
+
+  if (captureHoldsBtn) {
+    captureHoldsBtn.addEventListener("click", async () => {
+      if (!activeBookingId) return;
+      clearTrackerError();
+      captureHoldsBtn.disabled = true;
+      captureHoldsBtn.textContent = "Capturing...";
+      try {
+        const resp = await fetch(`/api/bookings/${encodeURIComponent(activeBookingId)}/capture`, { method: "POST" });
+        const updated = await resp.json();
+        if (!resp.ok) throw new Error(updated.error || "Failed to capture holds");
+        appendActivity(`Captured authorized holds for ${updated.bookingid}.`);
+        renderBooking(updated);
+        await refreshBookingList(updated.bookingid);
+      } catch (err) {
+        showTrackerError(err.message);
+      } finally {
+        captureHoldsBtn.disabled = false;
+        captureHoldsBtn.textContent = "Capture Holds";
+      }
+    });
+  }
+
+  if (cancelHoldsBtn) {
+    cancelHoldsBtn.addEventListener("click", async () => {
+      if (!activeBookingId) return;
+      if (!window.confirm("Release all uncaptured authorization holds for this group booking?")) return;
+      clearTrackerError();
+      cancelHoldsBtn.disabled = true;
+      cancelHoldsBtn.textContent = "Releasing...";
+      try {
+        const resp = await fetch(`/api/bookings/${encodeURIComponent(activeBookingId)}/cancel-holds`, { method: "POST" });
+        const updated = await resp.json();
+        if (!resp.ok) throw new Error(updated.error || "Failed to release holds");
+        appendActivity(`Released uncaptured holds for ${updated.bookingid}.`);
+        renderBooking(updated);
+      } catch (err) {
+        showTrackerError(err.message);
+      } finally {
+        cancelHoldsBtn.disabled = false;
+        cancelHoldsBtn.textContent = "Release Holds";
+      }
+    });
+  }
+
+  if (editSplitBtn) {
+    editSplitBtn.addEventListener("click", () => {
+      if (!currentBookingData || currentBookingData.paidcount > 0) return;
+      editingBookingId = currentBookingData.bookingid;
+      titleInput.value = currentBookingData.title;
+      amountInput.value = (Number(currentBookingData.totalcents || 0) / 100).toFixed(2);
+      currencySelect.value = (currentBookingData.currency || "usd").toLowerCase();
+      const modeRadio = document.querySelector(`input[name="mode"][value="${currentBookingData.mode}"]`);
+      if (modeRadio) modeRadio.checked = true;
+
+      participants = (currentBookingData.shares || []).map((s) => ({
+        name: s.name,
+        email: s.email || "",
+        weight: Number(s.weight) || 1
+      }));
+      const hasCustom = participants.some((m) => m.weight !== participants[0].weight);
+      const hasEmails = participants.some((m) => Boolean(m.email));
+      customWeightsToggle.checked = hasCustom;
+      if (includeEmailsToggle) includeEmailsToggle.checked = hasEmails;
+      if (manualCaptureToggle) manualCaptureToggle.checked = currentBookingData.capture_method === "manual";
+
+      updateCurrencyAndModeUI();
+      renderParticipants();
+      if (cancelEditBtn) cancelEditBtn.classList.remove("hidden");
+      submitLabel.textContent = "Save Split Changes";
+      document.getElementById("stage-01").scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }
+
+  if (cancelEditBtn) {
+    cancelEditBtn.addEventListener("click", () => {
+      editingBookingId = null;
+      cancelEditBtn.classList.add("hidden");
+      submitLabel.textContent = "Generate participant links";
+    });
+  }
 
   splitForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -653,30 +861,43 @@
 
     submitBtn.disabled = true;
     submitSpinner.classList.remove("hidden");
-    submitLabel.textContent = "Creating Stripe Shares...";
+    const isEditing = Boolean(editingBookingId);
+    submitLabel.textContent = isEditing ? "Saving Split Changes..." : "Creating Stripe Shares...";
 
     try {
-      const resp = await fetch("/api/splits", {
-        method: "POST",
+      const targetUrl = isEditing
+        ? `/api/bookings/${encodeURIComponent(editingBookingId)}`
+        : "/api/splits";
+      const resp = await fetch(targetUrl, {
+        method: isEditing ? "PATCH" : "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: titleInput.value.trim(),
           totalamount: amountInput.value,
           currency: currencySelect.value,
           mode: selectedMode(),
+          manual_capture: Boolean(manualCaptureToggle && manualCaptureToggle.checked),
           members: cleanedMembers
         })
       });
       const data = await resp.json();
-      if (!resp.ok) throw new Error(data.error || "Unable to create split");
+      if (!resp.ok) throw new Error(data.error || (isEditing ? "Unable to update split" : "Unable to create split"));
       if (!data.bookingid || !Array.isArray(data.shares) || data.shares.length === 0) {
         throw new Error("The server created no participant links. Check the Stripe configuration and try again.");
       }
 
+      if (isEditing) {
+        editingBookingId = null;
+        if (cancelEditBtn) cancelEditBtn.classList.add("hidden");
+      }
       previousShareStatuses = {};
       previousLocked = false;
       activityList.replaceChildren();
-      appendActivity(`Created booking ${data.bookingid} (${data.totalshares} shares via ${data.mode}).`);
+      appendActivity(
+        isEditing
+          ? `Updated booking ${data.bookingid} with fresh Stripe links.`
+          : `Created booking ${data.bookingid} (${data.totalshares} shares via ${data.mode}).`
+      );
       renderBooking(data);
       document.getElementById("stage-02").scrollIntoView({ behavior: "smooth", block: "start" });
       await refreshBookingList(data.bookingid);
@@ -691,7 +912,7 @@
     } finally {
       submitBtn.disabled = false;
       submitSpinner.classList.add("hidden");
-      submitLabel.textContent = "Generate Group Payment Links";
+      submitLabel.textContent = editingBookingId ? "Save Split Changes" : "Generate participant links";
     }
   });
 
@@ -699,19 +920,28 @@
     try {
       const resp = await fetch("/api/health");
       const h = await resp.json();
-      if (h.stripe_configured && h.webhook_secret_configured) {
-        healthDot.classList.remove("warn");
-        healthText.textContent = "Stripe & Webhooks Ready";
-      } else if (h.stripe_configured) {
-        healthDot.classList.add("warn");
-        healthText.textContent = "Stripe Ready (Webhook Unset)";
-      } else {
-        healthDot.classList.add("warn");
-        healthText.textContent = "Configure .env Keys";
+      if (healthDot && healthText) {
+        if (h.stripe_configured && h.webhook_secret_configured) {
+          healthDot.classList.remove("warn");
+          healthText.textContent = "Ready";
+        } else {
+          healthDot.classList.add("warn");
+          healthText.textContent = "Setup Required";
+        }
+      }
+      if (configSetupBanner) {
+        if (!h.stripe_configured || !h.webhook_secret_configured) {
+          configSetupBanner.textContent = "Stripe keys are not configured. Set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET in .env.";
+          configSetupBanner.classList.remove("hidden");
+        } else {
+          configSetupBanner.classList.add("hidden");
+        }
       }
     } catch {
-      healthDot.classList.add("warn");
-      healthText.textContent = "Health Check Offline";
+      if (healthDot && healthText) {
+        healthDot.classList.add("warn");
+        healthText.textContent = "Offline";
+      }
     }
   }
 
@@ -728,24 +958,430 @@
     });
   });
 
-  checkHealth();
+  // --- Auth & AI Agent Wiring ---
+  const authPortal = document.getElementById("authPortal");
+  const appWorkspace = document.getElementById("appWorkspace");
+  const authChip = document.getElementById("authChip");
+  const authUserLabel = document.getElementById("authUserLabel");
+  const authLogoutBtn = document.getElementById("authLogoutBtn");
+  const tabLoginBtn = document.getElementById("tabLoginBtn");
+  const tabRegisterBtn = document.getElementById("tabRegisterBtn");
+  const authError = document.getElementById("authError");
+  const authForm = document.getElementById("authForm");
+  const authNameField = document.getElementById("authNameField");
+  const authPhoneField = document.getElementById("authPhoneField");
+  const authNameInput = document.getElementById("authName");
+  const authEmailInput = document.getElementById("authEmail");
+  const authPhoneInput = document.getElementById("authPhone");
+  const authPasswordInput = document.getElementById("authPassword");
+  const authSubmitBtn = document.getElementById("authSubmitBtn");
+  const googleSignInContainer = document.getElementById("googleSignInContainer");
+  const configSetupBanner = document.getElementById("configSetupBanner");
 
-  // Initial render & resume booking from ?booking_id=...
-  updateCurrencyAndModeUI();
-  renderParticipants();
+  const aiPromptInput = document.getElementById("aiPromptInput");
+  const aiParseBtn = document.getElementById("aiParseBtn");
+  const guardPanel = document.getElementById("guardPanel");
+  const guardSource = document.getElementById("guardSource");
+  const guardRecommendations = document.getElementById("guardRecommendations");
+  const nudgeBtn = document.getElementById("nudgeBtn");
+  const nudgePanel = document.getElementById("nudgePanel");
+  const nudgeSummary = document.getElementById("nudgeSummary");
+  const nudgeRecommendations = document.getElementById("nudgeRecommendations");
+  const nudgeList = document.getElementById("nudgeList");
+  const remindAllBtn = document.getElementById("remindAllBtn");
+  const remindAllStatus = document.getElementById("remindAllStatus");
+  const landingPreviewAmount = document.getElementById("landingPreviewAmount");
+  const landingPreviewRows = document.getElementById("landingPreviewRows");
+  const landingPreviewTotal = document.getElementById("landingPreviewTotal");
+  const landingUsePresetBtn = document.getElementById("landingUsePresetBtn");
+  let activeLandingPresetKey = "usd3";
 
-  const urlParams = new URLSearchParams(window.location.search);
-  const initialBookingId = urlParams.get("booking_id");
-  refreshBookingList(initialBookingId)
-    .then((bookings) => {
+  let authMode = "login";
+  let currentUser = null;
+
+  function setAuthMode(nextMode) {
+    authMode = nextMode;
+    const isReg = nextMode === "register";
+    authSubmitBtn.textContent = isReg ? "Create Account" : "Sign In";
+    authNameField.classList.toggle("hidden", !isReg);
+    authPhoneField.classList.toggle("hidden", !isReg);
+    tabLoginBtn.setAttribute("aria-selected", String(!isReg));
+    tabRegisterBtn.setAttribute("aria-selected", String(isReg));
+    authError.classList.add("hidden");
+  }
+
+  function applyAuthUser(user) {
+    currentUser = user || null;
+    const signedIn = Boolean(currentUser);
+    if (authPortal) authPortal.classList.toggle("hidden", signedIn);
+    if (appWorkspace) appWorkspace.classList.toggle("hidden", !signedIn);
+    if (authChip) authChip.classList.toggle("hidden", !signedIn);
+
+    if (signedIn) {
+      authUserLabel.textContent = currentUser.name || currentUser.email;
+    } else {
+      authUserLabel.textContent = "";
+      stopPolling();
+      activeBookingId = null;
+      if (trackerContent) trackerContent.classList.add("hidden");
+      if (trackerEmpty) trackerEmpty.classList.remove("hidden");
+      if (nudgePanel) nudgePanel.classList.add("hidden");
+    }
+  }
+
+  async function loadAuthenticatedWorkspace() {
+    if (!currentUser) return;
+    const pendingPreset = sessionStorage.getItem("transitsplit_pending_preset");
+    if (pendingPreset) {
+      sessionStorage.removeItem("transitsplit_pending_preset");
+      applyPreset(pendingPreset);
+    }
+    const urlParams = new URLSearchParams(window.location.search);
+    const initialBookingId = urlParams.get("booking_id");
+    try {
+      const bookings = await refreshBookingList(initialBookingId);
       const booking = bookings.find((item) => item.bookingid === initialBookingId) || bookings[0];
       if (!booking) return;
       previousShareStatuses = {};
       previousLocked = null;
-      return fetchBooking(booking.bookingid).then((loadedBooking) => {
-        appendActivity(`Resumed tracking booking ${booking.bookingid}.`);
-        if (!loadedBooking.locked) startPolling(booking.bookingid);
+      const loadedBooking = await fetchBooking(booking.bookingid);
+      appendActivity(`Resumed tracking booking ${booking.bookingid}.`);
+      if (!loadedBooking.locked) startPolling(booking.bookingid);
+    } catch (err) {
+      showTrackerError(err.message);
+    }
+  }
+
+  async function refreshAuthState() {
+    try {
+      const resp = await fetch("/api/auth/me");
+      const data = await resp.json();
+      if (resp.ok && data.user) {
+        applyAuthUser(data.user);
+        await loadAuthenticatedWorkspace();
+        return data.user;
+      }
+    } catch {
+      // Fall through to signed-out portal
+    }
+    applyAuthUser(null);
+    return null;
+  }
+
+  async function runSettlementGuard(bookingId = null) {
+    if (!currentUser || !guardPanel) return;
+    try {
+      const payload = bookingId
+        ? { bookingid: bookingId }
+        : {
+            title: titleInput.value.trim(),
+            totalamount: amountInput.value,
+            currency: currencySelect.value,
+            mode: selectedMode(),
+            members: participants.map((m) => ({ name: m.name.trim(), weight: m.weight }))
+          };
+      const resp = await fetch("/api/agents/plan-settlement", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
       });
-    })
-    .catch((err) => showTrackerError(err.message));
+      if (!resp.ok) return;
+      const data = await resp.json();
+      guardPanel.classList.remove("hidden");
+      guardSource.textContent = `mode: ${data.recommended_mode}`;
+      guardRecommendations.textContent = (data.recommendations || []).join(" • ");
+    } catch {
+      // Non-blocking guidance
+    }
+  }
+
+  if (tabLoginBtn) tabLoginBtn.addEventListener("click", () => setAuthMode("login"));
+  if (tabRegisterBtn) tabRegisterBtn.addEventListener("click", () => setAuthMode("register"));
+
+  if (authForm) {
+    authForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      authError.classList.add("hidden");
+      authSubmitBtn.disabled = true;
+      try {
+        const endpoint = authMode === "register" ? "/api/auth/register" : "/api/auth/login";
+        const payload = authMode === "register"
+          ? {
+              name: authNameInput.value.trim(),
+              email: authEmailInput.value.trim(),
+              phone: authPhoneInput.value.trim(),
+              password: authPasswordInput.value
+            }
+          : {
+              email: authEmailInput.value.trim(),
+              password: authPasswordInput.value
+            };
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "Authentication failed");
+        applyAuthUser(data.user);
+        authForm.reset();
+        await loadAuthenticatedWorkspace();
+      } catch (err) {
+        authError.textContent = err.message;
+        authError.classList.remove("hidden");
+      } finally {
+        authSubmitBtn.disabled = false;
+      }
+    });
+  }
+
+  if (authLogoutBtn) {
+    authLogoutBtn.addEventListener("click", async () => {
+      await fetch("/api/auth/logout", { method: "POST" });
+      applyAuthUser(null);
+      setAuthMode("login");
+    });
+  }
+
+  const googleClientId = document.body.getAttribute("data-google-client-id") || "";
+  if (googleClientId && googleSignInContainer) {
+    window.addEventListener("load", () => {
+      if (!window.google || !window.google.accounts || !window.google.accounts.id) return;
+      window.google.accounts.id.initialize({
+        client_id: googleClientId,
+        callback: async (response) => {
+          try {
+            const resp = await fetch("/api/auth/google", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id_token: response.credential })
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.error || "Google Sign-In failed");
+            applyAuthUser(data.user);
+            await loadAuthenticatedWorkspace();
+          } catch (err) {
+            authError.textContent = err.message;
+            authError.classList.remove("hidden");
+          }
+        }
+      });
+      window.google.accounts.id.renderButton(googleSignInContainer, { theme: "outline", size: "large" });
+    });
+  }
+
+  if (aiParseBtn && aiPromptInput) {
+    aiParseBtn.addEventListener("click", async () => {
+      const prompt = aiPromptInput.value.trim();
+      if (!prompt) {
+        showFormError("Enter a short description for AI Quick-Fill first.");
+        return;
+      }
+      clearFormError();
+      aiParseBtn.disabled = true;
+      aiParseBtn.textContent = "Parsing...";
+      try {
+        const resp = await fetch("/api/agents/parse-split", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt })
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "Could not parse prompt");
+
+        titleInput.value = data.title || "Group Split";
+        amountInput.value = data.amount || "100.00";
+        if (data.currency) currencySelect.value = data.currency.toLowerCase();
+        if (Array.isArray(data.participants) && data.participants.length > 0) {
+          participants = data.participants.map((p) => ({
+            name: p.name,
+            email: p.email || "",
+            weight: Number(p.weight) || 1
+          }));
+          const hasCustom = participants.some((m) => m.weight !== participants[0].weight);
+          const hasEmails = participants.some((m) => Boolean(m.email));
+          customWeightsToggle.checked = hasCustom;
+          if (includeEmailsToggle && hasEmails) includeEmailsToggle.checked = true;
+        }
+        updateCurrencyAndModeUI();
+        renderParticipants();
+        await runSettlementGuard(null);
+      } catch (err) {
+        showFormError(err.message);
+      } finally {
+        aiParseBtn.disabled = false;
+        aiParseBtn.textContent = "AI Quick-Fill";
+      }
+    });
+  }
+
+  if (nudgeBtn) {
+    nudgeBtn.addEventListener("click", async () => {
+      if (!activeBookingId) return;
+      clearTrackerError();
+      nudgeBtn.disabled = true;
+      nudgeBtn.textContent = "Drafting...";
+      try {
+        const resp = await fetch(`/api/agents/nudge/${encodeURIComponent(activeBookingId)}`, {
+          method: "POST"
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "Failed to generate nudges");
+
+        nudgePanel.classList.remove("hidden");
+        nudgeSummary.textContent = data.summary || "";
+        nudgeRecommendations.textContent = (data.recommendations || []).join(" • ");
+        nudgeList.replaceChildren();
+
+        for (const item of data.nudges || []) {
+          const card = document.createElement("div");
+          card.className = "nudge-card";
+
+          const header = document.createElement("strong");
+          header.textContent = `${item.name} (${item.amountformatted} — ${item.status})`;
+
+          const msg = document.createElement("p");
+          msg.textContent = item.message;
+
+          const btnRow = document.createElement("div");
+          btnRow.style.display = "flex";
+          btnRow.style.alignItems = "center";
+          btnRow.style.gap = "8px";
+          btnRow.style.flexWrap = "wrap";
+
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "btn btn-secondary";
+          copyBtn.textContent = "Copy Reminder";
+          copyBtn.addEventListener("click", async () => {
+            try {
+              await navigator.clipboard.writeText(item.message);
+              copyBtn.textContent = "Copied!";
+              setTimeout(() => { copyBtn.textContent = "Copy Reminder"; }, 1400);
+            } catch {
+              window.prompt("Copy reminder:", item.message);
+            }
+          });
+
+          const itemStatus = document.createElement("span");
+          itemStatus.className = "reminder-status";
+          itemStatus.setAttribute("aria-live", "polite");
+
+          const sendBtn = document.createElement("button");
+          sendBtn.type = "button";
+          sendBtn.className = "btn btn-secondary";
+          sendBtn.textContent = "Send Reminder";
+          if (!item.has_email) {
+            sendBtn.disabled = true;
+            sendBtn.title = "Add an email on the share row first";
+          } else {
+            sendBtn.addEventListener("click", () => {
+              sendShareReminder(item.shareid, item.name, item.email, itemStatus, sendBtn);
+            });
+          }
+
+          btnRow.appendChild(copyBtn);
+          btnRow.appendChild(sendBtn);
+          btnRow.appendChild(itemStatus);
+
+          card.appendChild(header);
+          card.appendChild(msg);
+          card.appendChild(btnRow);
+          nudgeList.appendChild(card);
+        }
+        appendActivity("Settlement Concierge generated payment nudges.");
+      } catch (err) {
+        showTrackerError(err.message);
+      } finally {
+        nudgeBtn.disabled = false;
+        nudgeBtn.textContent = "Generate AI Nudges";
+      }
+    });
+  }
+
+  if (remindAllBtn) {
+    remindAllBtn.addEventListener("click", async () => {
+      if (!activeBookingId) return;
+      clearTrackerError();
+      remindAllBtn.disabled = true;
+      remindAllBtn.textContent = "Sending...";
+      try {
+        const resp = await fetch(`/api/bookings/${encodeURIComponent(activeBookingId)}/remind-all`, {
+          method: "POST"
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "Failed to send reminders");
+
+        const count = (data.results || []).length;
+        if (data.status === "fallback") {
+          const firstMailto = (data.results || []).find((r) => r.mailto_url)?.mailto_url;
+          if (firstMailto) window.location.href = firstMailto;
+          if (remindAllStatus) remindAllStatus.textContent = `Draft opened (${count})`;
+        } else if (remindAllStatus) {
+          remindAllStatus.textContent = `Reminders sent (${count})`;
+        }
+        if (remindAllStatus) {
+          remindAllStatus.classList.add("show");
+          setTimeout(() => {
+            remindAllStatus.classList.remove("show");
+            if (activeBookingId) fetchBooking(activeBookingId).catch(() => {});
+          }, 1800);
+        }
+        appendActivity(`Batch reminder processed for ${count} participant(s).`);
+      } catch (err) {
+        showTrackerError(err.message);
+      } finally {
+        remindAllBtn.disabled = false;
+        remindAllBtn.textContent = "Send All Reminders";
+      }
+    });
+  }
+
+  function renderLandingPreview(key) {
+    const preset = PRESETS[key];
+    if (!preset || !landingPreviewRows) return;
+    activeLandingPresetKey = key;
+    document.querySelectorAll(".landing-preset").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.preset === key));
+    });
+    const totalMinor = toMinorUnits(preset.totalamount, preset.currency);
+    const weights = preset.members.map((m) => Number(m.weight) || 1);
+    const shares = computeExactShares(totalMinor, weights);
+    if (landingPreviewAmount) {
+      landingPreviewAmount.textContent = `${preset.totalamount} ${preset.currency.toUpperCase()}`;
+    }
+    landingPreviewRows.replaceChildren();
+    preset.members.forEach((member, idx) => {
+      const row = document.createElement("div");
+      row.className = "preview-row mono tabular";
+      const nameSpan = document.createElement("span");
+      nameSpan.textContent = member.name;
+      const amtSpan = document.createElement("span");
+      amtSpan.textContent = `${formatMinorUnits(shares[idx] || 0, preset.currency)} (${shares[idx] || 0} cents)`;
+      row.appendChild(nameSpan);
+      row.appendChild(amtSpan);
+      landingPreviewRows.appendChild(row);
+    });
+    if (landingPreviewTotal) {
+      landingPreviewTotal.textContent = `${totalMinor.toLocaleString()} cents · 0 lost`;
+    }
+  }
+
+  document.querySelectorAll(".landing-preset").forEach((btn) => {
+    btn.addEventListener("click", () => renderLandingPreview(btn.dataset.preset));
+  });
+  if (landingUsePresetBtn) {
+    landingUsePresetBtn.addEventListener("click", () => {
+      sessionStorage.setItem("transitsplit_pending_preset", activeLandingPresetKey);
+      if (authEmailInput) authEmailInput.focus();
+    });
+  }
+  renderLandingPreview("usd3");
+
+  refreshAuthState();
+  checkHealth();
+
+  // Initial render of Stage 01 configurator
+  updateCurrencyAndModeUI();
+  renderParticipants();
 })();

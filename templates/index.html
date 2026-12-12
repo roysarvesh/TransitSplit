@@ -6,29 +6,130 @@
   <meta name="theme-color" content="#f3f0e9" />
   <title>TransitSplit — Settlement studio</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css', v='20261211-2') }}" />
+  {% if google_client_id %}
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  {% endif %}
 </head>
-<body>
+<body data-google-client-id="{{ google_client_id }}">
   <header class="topbar">
     <div class="topbar-inner">
       <a class="brand" href="/" aria-label="TransitSplit home"><span class="brand-mark" aria-hidden="true">TS</span><span class="brand-copy"><strong>TransitSplit</strong><small>Settlement studio / 2026</small></span></a>
-      <div class="topbar-actions"><span id="healthPill" class="health-pill" title="Backend &amp; Stripe readiness"><span id="healthDot" class="health-dot warn" aria-hidden="true"></span><span id="healthText">Checking status...</span></span><button id="themeToggle" type="button" class="btn btn-secondary" aria-pressed="false">Dark Mode</button></div>
+      <div class="topbar-actions"><span id="authChip" class="auth-chip hidden"><span id="authUserLabel"></span><button id="authLogoutBtn" type="button" class="btn btn-secondary">Sign out</button></span><button id="themeToggle" type="button" class="btn btn-secondary" aria-pressed="false">Dark Mode</button></div>
     </div>
   </header>
-  <main id="main" class="shell">
-    <section class="hero" aria-labelledby="pageHeading"><div class="eyebrow">Payment operations / live workspace</div><h1 id="pageHeading">One brief.<br /><em>Every share settled.</em></h1><div class="hero-foot"><p>Configure the split, publish participant links, and watch webhook-verified settlement move in real time.</p><span class="hero-stamp">TS / 01—03</span></div></section>
+
+  <!-- Signed-out View: Front-Page Landing Showcase + Sign-In Portal -->
+  <section id="authPortal" class="landing-shell" aria-labelledby="authPortalTitle">
+    <div class="landing-showcase">
+      <div class="editorial-block">
+        <span class="landing-num mono">01</span>
+        <div>
+          <div class="eyebrow">Cross-border group settlement</div>
+          <h1 id="authPortalTitle">Split overseas trips.<br /><em>Lock only when paid.</em></h1>
+          <p class="landing-lead">TransitSplit turns shared international bookings into exact minor-unit Stripe Checkout Sessions and Payment Links in USD, EUR, GBP, SGD, CAD, or AUD—never front 100% of a group booking again.</p>
+        </div>
+      </div>
+
+      <div class="editorial-block">
+        <span class="landing-num mono">02</span>
+        <div>
+          <div class="eyebrow">Closed-loop workflow</div>
+          <div class="loop-strip" role="list" aria-label="Settlement workflow">
+            <div class="loop-step" role="listitem"><strong>Configure</strong><small>Exact integer-cent split</small></div>
+            <span class="loop-arrow" aria-hidden="true">→</span>
+            <div class="loop-step" role="listitem"><strong>Share Links</strong><small>Checkout or Payment Link</small></div>
+            <span class="loop-arrow" aria-hidden="true">→</span>
+            <div class="loop-step" role="listitem"><strong>Webhook Settlement</strong><small>Signed event verification</small></div>
+            <span class="loop-arrow" aria-hidden="true">→</span>
+            <div class="loop-step" role="listitem"><strong>Lock</strong><small>Confirmed at 100% paid</small></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="editorial-block">
+        <span class="landing-num mono">03</span>
+        <div>
+          <div class="eyebrow">Interactive live split preview</div>
+          <div id="landingPreview" class="landing-preview">
+            <div class="landing-preview-head">
+              <div class="presets" style="margin-bottom:0;" role="group" aria-label="Landing preview presets">
+                <button type="button" class="preset-btn landing-preset" data-preset="usd3" aria-pressed="true">Tokyo / 3-way USD</button>
+                <button type="button" class="preset-btn landing-preset" data-preset="gbp4" aria-pressed="false">London / 4-way GBP</button>
+                <button type="button" class="preset-btn landing-preset" data-preset="sgd3" aria-pressed="false">Rail / Weighted SGD</button>
+              </div>
+              <span id="landingPreviewAmount" class="mono tabular">100.00 USD</span>
+            </div>
+            <div id="landingPreviewRows" class="landing-preview-rows"></div>
+            <div class="landing-preview-foot">
+              <span id="landingPreviewTotal" class="mono tabular">10,000 cents · 0 lost</span>
+              <button id="landingUsePresetBtn" type="button" class="btn btn-secondary">Use this split →</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="overview-grid">
+        <div class="overview-item"><strong>Agent 1 · Split Architect</strong><span>Parses natural-language group prompts (including emails) into exact participant shares.</span></div>
+        <div class="overview-item"><strong>Agent 2 · Settlement Guard</strong><span>Recommends payment surface, re-issue actions, and edit/delete safety.</span></div>
+        <div class="overview-item"><strong>Agent 3 · Concierge</strong><span>Drafts copy-ready nudges and dispatches participant payment reminders.</span></div>
+      </div>
+    </div>
+    <div class="auth-portal-card">
+      <div class="eyebrow">Account Portal</div>
+      <h2 class="card-title" style="margin:6px 0 6px;font-size:1.35rem;">Sign in to your workspace</h2>
+      <p class="card-subtitle" style="margin-bottom:16px;">Create an account or sign in to manage your overseas split sessions.</p>
+      <div class="auth-tabs" role="tablist">
+        <button id="tabLoginBtn" type="button" class="btn btn-secondary" aria-selected="true">Sign In</button>
+        <button id="tabRegisterBtn" type="button" class="btn btn-secondary" aria-selected="false">Create Account</button>
+      </div>
+      <div id="authError" class="error-banner hidden" role="alert"></div>
+      <form id="authForm">
+        <div id="authNameField" class="field hidden">
+          <label for="authName">Full Name</label>
+          <input id="authName" type="text" placeholder="Alice Rivera" />
+        </div>
+        <div class="field">
+          <label for="authEmail">Email</label>
+          <input id="authEmail" type="email" placeholder="alice@example.com" required />
+        </div>
+        <div id="authPhoneField" class="field hidden">
+          <label for="authPhone">Phone Number</label>
+          <input id="authPhone" type="tel" placeholder="+1 555 010 9988" />
+        </div>
+        <div class="field">
+          <label for="authPassword">Password</label>
+          <input id="authPassword" type="password" placeholder="Min 6 characters" required />
+        </div>
+        <button id="authSubmitBtn" type="submit" class="btn btn-primary">Sign In</button>
+      </form>
+      <div style="margin-top:16px;text-align:center;">
+        {% if google_client_id %}
+        <div class="card-subtitle" style="margin-bottom:8px;">or continue with Google</div>
+        <div id="googleSignInContainer" style="display:flex;justify-content:center;"></div>
+        {% else %}
+        <div class="card-subtitle">Google Sign-In is disabled (set <code>GOOGLE_CLIENT_ID</code> in <code>.env</code> to enable).</div>
+        {% endif %}
+      </div>
+    </div>
+  </section>
+
+  <!-- Authenticated Workspace -->
+  <main id="appWorkspace" class="shell hidden">
+    <section class="hero" aria-labelledby="pageHeading"><div class="eyebrow">Payment operations / Cross-border workspace</div><h1 id="pageHeading">One brief.<br /><em>Every share settled.</em></h1><div class="hero-foot"><p>Configure overseas group splits in USD, EUR, GBP, SGD, CAD, or AUD, publish per-participant Stripe Checkout Sessions or Payment Links, and lock bookings only once every share clears via signed webhooks.</p><span class="hero-stamp">TS / 01—03</span></div><div id="configSetupBanner" class="error-banner hidden" role="status"></div><div class="overview-grid"><div class="overview-item"><strong>Overseas Currencies</strong><span>Exact minor-unit splits in USD, EUR, GBP, SGD, CAD, AUD without INR conversion.</span></div><div class="overview-item"><strong>Webhook Lock &amp; Re-issue</strong><span>Bookings stay OPEN until all shares clear; failed shares can be re-issued safely.</span></div><div class="overview-item"><strong>Safe Delete &amp; 3 AI Agents</strong><span>Delete splits only when 0 shares are paid; Split Architect, Settlement Guard, and Concierge.</span></div></div></section>
     <nav class="stage-nav" aria-label="Settlement stages"><a href="#stage-01"><span>01</span> Split Configurator</a><a href="#stage-02"><span>02</span> Shares &amp; Links</a><a href="#stage-03"><span>03</span> Settlement Log</a></nav>
     <section id="stage-01" class="stage stage-builder" aria-labelledby="builderHeading">
       <div class="stage-index">01</div><div class="stage-intro"><div class="eyebrow">Build the brief</div><h2 id="builderHeading">Split<br /><em>Configurator</em></h2><p>Set the total, choose the payment surface, and make the math visible before anything ships.</p><div class="stage-rule"></div><p class="micro-note">Exact minor-unit allocation<br />Stripe-safe guardrails</p></div>
-      <div class="builder-panel"><div class="panel-topline"><span>New settlement brief</span><span class="mono">LIVE PREVIEW</span></div><div class="presets" role="group" aria-label="Sample scenarios"><span class="preset-label">Sample scenarios</span><button type="button" class="preset-btn" data-preset="usd3">Tokyo / 3-way</button><button type="button" class="preset-btn" data-preset="gbp4">London / 4-way</button><button type="button" class="preset-btn" data-preset="sgd3">Rail / weighted</button></div><div id="formError" class="error-banner hidden" role="alert"></div>
+      <div class="builder-panel"><div class="panel-topline"><span>New settlement brief</span><span class="mono">LIVE PREVIEW</span></div><div class="ai-bar" role="region" aria-label="AI Quick-Fill Split Architect"><input id="aiPromptInput" type="text" placeholder="AI Quick-Fill: e.g. Split 240 USD family plan between Alice, Bob, and Charlie; Alice pays 50%" aria-label="Natural language split prompt" /><button id="aiParseBtn" type="button" class="btn btn-secondary">AI Quick-Fill</button></div><div class="presets" role="group" aria-label="Sample scenarios"><span class="preset-label">Sample scenarios</span><button type="button" class="preset-btn" data-preset="usd3">Tokyo / 3-way</button><button type="button" class="preset-btn" data-preset="gbp4">London / 4-way</button><button type="button" class="preset-btn" data-preset="sgd3">Rail / weighted</button></div><div id="formError" class="error-banner hidden" role="alert"></div>
         <form id="splitForm" novalidate><div class="field field-wide"><label for="title">Booking / itinerary title</label><input id="title" name="title" type="text" value="Tokyo Group Rail &amp; Tour Pass" required /></div><div class="field-grid"><div class="field"><label for="totalamount">Total amount</label><input id="totalamount" name="totalamount" type="number" step="0.01" min="0.01" value="100.00" required /></div><div class="field"><label for="currency">Currency / region</label><select id="currency" name="currency"><option value="usd" selected>USD — US Dollar</option><option value="eur">EUR — Euro</option><option value="gbp">GBP — British Pound</option><option value="sgd">SGD — Singapore Dollar</option><option value="cad">CAD — Canadian Dollar</option><option value="aud">AUD — Australian Dollar</option></select></div></div><div class="field"><div id="guardrailNote" class="guardrail"></div></div>
           <div class="field"><label>Payment mode</label><div class="segmented" role="radiogroup" aria-label="Stripe Payment Flow"><label class="mode-option"><input type="radio" name="mode" value="checkout" checked /><span class="mode-card"><b>Checkout Session</b><small>One-time hosted session</small></span></label><label class="mode-option"><input type="radio" name="mode" value="link" /><span class="mode-card"><b>Payment Link</b><small>Reusable shareable link</small></span></label></div><p id="modeMicrocopy" class="field-note"></p></div>
-          <div class="field"><div class="participants-header"><label>Participants &amp; live share preview</label><div style="display:flex;gap:12px;align-items:center;"><label class="toggle-wrap"><input id="includeEmailsToggle" type="checkbox" /><span>Emails</span></label><label class="toggle-wrap"><input id="customWeightsToggle" type="checkbox" /><span>Custom weights</span></label></div></div><div id="participantList" class="participant-list"></div><button id="addParticipantBtn" type="button" class="btn btn-secondary">+ Add participant</button></div><div class="preview-bar tabular"><span>Minor units <strong id="previewTotalMinor">0 cents</strong></span><span id="previewSumCheck">Exact sum: 0.00 USD</span></div><button id="submitBtn" type="submit" class="btn btn-primary"><span id="submitSpinner" class="spinner hidden" aria-hidden="true"></span><span id="submitLabel">Generate participant links</span><span aria-hidden="true">↗</span></button>
+          <div class="field"><label class="toggle-wrap"><input id="manualCaptureToggle" type="checkbox" /><span>Hold &amp; Capture Later (authorize first, capture when group is ready)</span></label></div>
+          <div class="field"><div class="participants-header"><label>Participants &amp; live share preview</label><div style="display:flex;gap:12px;align-items:center;"><label class="toggle-wrap"><input id="includeEmailsToggle" type="checkbox" checked /><span>Emails</span></label><label class="toggle-wrap"><input id="customWeightsToggle" type="checkbox" /><span>Custom weights</span></label></div></div><div id="participantList" class="participant-list"></div><button id="addParticipantBtn" type="button" class="btn btn-secondary">+ Add participant</button></div><div class="preview-bar tabular"><span>Minor units <strong id="previewTotalMinor">0 cents</strong></span><span id="previewSumCheck">Exact sum: 0.00 USD</span></div><div id="guardPanel" class="nudge-panel hidden"><div class="panel-topline"><span>Agent 2 · Settlement Guard</span><span id="guardSource" class="mono"></span></div><div id="guardRecommendations" class="card-subtitle"></div></div><div style="display:flex;gap:10px;align-items:center;"><button id="submitBtn" type="submit" class="btn btn-primary"><span id="submitSpinner" class="spinner hidden" aria-hidden="true"></span><span id="submitLabel">Generate participant links</span><span aria-hidden="true">↗</span></button><button id="cancelEditBtn" type="button" class="btn btn-secondary hidden" style="white-space:nowrap;">Cancel Edit</button></div>
         </form>
       </div>
     </section>
     <section id="stage-02" class="stage stage-tracker" aria-labelledby="trackerHeading">
       <div class="stage-index">02</div><div class="stage-intro"><div class="eyebrow">Distribute with intent</div><h2 id="trackerHeading">Participant<br /><em>Shares &amp; Links</em></h2><p>Every participant gets a clear amount, a traceable share ID, and a payment surface built for forwarding.</p><div class="stage-rule"></div><p class="micro-note">Copy once. Re-issue safely.<br />No secret keys in the browser.</p></div>
-      <div class="tracker-panel"><div id="liveAnnouncer" class="sr-only" aria-live="polite"></div><div id="trackerError" class="error-banner hidden" role="alert"></div><div class="split-switcher"><label for="savedSplitsSelect">Active / Saved Splits</label><select id="savedSplitsSelect" aria-label="Active or saved split" disabled><option value="">No saved splits</option></select></div><div id="trackerEmpty" class="empty-state"><span class="empty-number">02 / —</span><h3>Waiting for a live brief</h3><p>Create a split in stage 01 to generate individual links and begin settlement tracking.</p></div><div id="trackerContent" class="hidden"><div class="booking-head"><div><div class="eyebrow">Active booking</div><h3 id="bookingTitle"></h3><div class="booking-meta"><span>ID <code id="bookingIdText" class="mono"></code></span><span>Total <strong id="bookingTotal" class="tabular"></strong></span><span>Mode <strong id="bookingMode"></strong></span></div></div><span id="lockPill" class="status-pill pill-pending">OPEN — AWAITING SHARES</span></div><div class="progress-wrap"><div class="progress-labels tabular"><span id="progressLabel">0 / 0 shares paid</span><span id="pollLabel">Auto-polling every 3s</span></div><div id="progressTrack" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="progressFill" class="progress-fill"></div></div></div><div class="tracker-actions"><button id="refreshNowBtn" type="button" class="btn btn-secondary">Refresh now ↻</button><button id="deleteSplitBtn" type="button" class="btn btn-reissue hidden">Delete Split</button></div><div id="shareList" class="share-list"></div><details class="testcards-bar"><summary>Demo test cards / one-click copy</summary><div class="testcards-grid"><button type="button" class="btn btn-secondary copy-card-btn" data-card="4242424242424242">Success / 4242</button><button type="button" class="btn btn-secondary copy-card-btn" data-card="4000000000000002">Decline / 0002</button><button type="button" class="btn btn-secondary copy-card-btn" data-card="4000000000003220">3DS / 3220</button></div></details></div></div>
+      <div class="tracker-panel"><div id="liveAnnouncer" class="sr-only" aria-live="polite"></div><div id="trackerError" class="error-banner hidden" role="alert"></div><div class="split-switcher"><label for="savedSplitsSelect">Active / Saved Splits</label><select id="savedSplitsSelect" aria-label="Active or saved split" disabled><option value="">No saved splits</option></select></div><div id="trackerEmpty" class="empty-state"><span class="empty-number">02 / —</span><h3>Waiting for a live brief</h3><p>Create a split in stage 01 to generate individual links and begin settlement tracking.</p></div><div id="trackerContent" class="hidden"><div class="booking-head"><div><div class="eyebrow">Active booking</div><h3 id="bookingTitle"></h3><div class="booking-meta"><span>ID <code id="bookingIdText" class="mono"></code></span><span>Total <strong id="bookingTotal" class="tabular"></strong></span><span>Mode <strong id="bookingMode"></strong></span></div></div><span id="lockPill" class="status-pill pill-pending">OPEN — AWAITING SHARES</span></div><div class="progress-wrap"><div class="progress-labels tabular"><span id="progressLabel">0 / 0 shares paid</span><span id="pollLabel">Auto-polling every 3s</span></div><div id="progressTrack" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="progressFill" class="progress-fill"></div></div></div><div class="tracker-actions"><button id="nudgeBtn" type="button" class="btn btn-secondary">Generate AI Nudges</button><button id="refreshNowBtn" type="button" class="btn btn-secondary">Refresh now ↻</button><button id="captureHoldsBtn" type="button" class="btn btn-checkout hidden">Capture Holds</button><button id="cancelHoldsBtn" type="button" class="btn btn-secondary hidden">Release Holds</button><button id="editSplitBtn" type="button" class="btn btn-secondary hidden">Edit Split</button><button id="deleteSplitBtn" type="button" class="btn btn-reissue">Delete Split</button></div><p id="editLockNote" class="field-note hidden" style="margin-bottom:12px;">Editing and deletion are locked once any participant share is paid.</p><div id="nudgePanel" class="nudge-panel hidden"><div class="panel-topline"><span>Settlement Concierge</span><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span id="nudgeSummary" class="mono"></span><button id="remindAllBtn" type="button" class="btn btn-checkout">Send All Reminders</button><span id="remindAllStatus" class="reminder-status" aria-live="polite"></span></div></div><div id="nudgeRecommendations" class="card-subtitle"></div><div id="nudgeList" class="nudge-list"></div></div><div id="shareList" class="share-list"></div><details class="testcards-bar"><summary>Demo test cards / one-click copy</summary><div class="testcards-grid"><button type="button" class="btn btn-secondary copy-card-btn" data-card="4242424242424242">Success / 4242</button><button type="button" class="btn btn-secondary copy-card-btn" data-card="4000000000000002">Decline / 0002</button><button type="button" class="btn btn-secondary copy-card-btn" data-card="4000000000003220">3DS / 3220</button></div></details></div></div>
     </section>
     <section id="stage-03" class="stage stage-log" aria-labelledby="logHeading"><div class="stage-index">03</div><div class="stage-intro"><div class="eyebrow">Observe the handoff</div><h2 id="logHeading">Live Webhook<br /><em>Settlement &amp; Log</em></h2><p>Stripe events, guardrails, retries, and the final lock state in one concise operational timeline.</p></div><div class="log-panel"><div class="panel-topline"><span>Event stream</span><label class="toggle-wrap log-toggle"><input id="showLogs" type="checkbox" checked /><span>Show activity log</span></label><span class="live-indicator"><i></i> LIVE</span></div><details id="activityPanel" class="activity-panel" open><summary>Live event / guardrail activity</summary><ul id="activityList" class="activity-list"><li class="activity-item"><span>Settlement log will appear here after a brief is created.</span><span class="activity-time tabular">--:--:--</span></li></ul></details></div></section>
   </main>

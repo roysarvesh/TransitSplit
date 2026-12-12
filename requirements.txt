@@ -1,0 +1,6 @@
+flask
+stripe
+gunicorn
+python-dotenv
+requests
+werkzeug

@@ -1,21 +1,40 @@
 import json
 import os
+import re
+import smtplib
+import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from email.message import EmailMessage
+from urllib.parse import quote
 
+import requests
 import stripe
 from dotenv import load_dotenv
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, session
+from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
 
 app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "dev-secret-change-me")
 
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "").strip()
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
 APP_BASE_URL = os.getenv("APP_BASE_URL", "http://localhost:5000").rstrip("/")
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
+try:
+    SMTP_PORT = int(os.getenv("SMTP_PORT", "587").strip() or "587")
+except ValueError:
+    SMTP_PORT = 587
+SMTP_USER = os.getenv("SMTP_USER", "").strip()
+SMTP_PASS = os.getenv("SMTP_PASS", "").strip()
+SMTP_FROM = (os.getenv("SMTP_FROM", "") or SMTP_USER).strip()
 
 ZERO_DECIMAL_CURRENCIES = {
     "bif", "clp", "djf", "gnf", "jpy", "kmf", "krw",
@@ -38,14 +57,105 @@ STATE_FILE = os.getenv(
     "TRANSITSPLIT_STATE_FILE",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "state.json"),
 )
+DB_FILE = os.getenv(
+    "TRANSITSPLIT_DB_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "transitsplit.db"),
+)
 _store_lock = threading.Lock()
 BOOKINGS: dict[str, dict] = {}
 PROCESSED_EVENT_IDS: set[str] = set()
 
 
+def _get_db_conn() -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(DB_FILE), exist_ok=True)
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _init_db() -> None:
+    with _get_db_conn() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                phone TEXT DEFAULT '',
+                password_hash TEXT NOT NULL,
+                google_sub TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+
+
+_init_db()
+
+
+def _serialize_user(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "email": row["email"],
+        "phone": row["phone"] or "",
+        "has_google": bool(row["google_sub"]),
+        "created_at": row["created_at"],
+    }
+
+
+def _current_user() -> dict | None:
+    uid = session.get("user_id")
+    if not uid:
+        return None
+    with _get_db_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+    return _serialize_user(row) if row else None
+
+
+def _require_auth() -> tuple[dict | None, tuple | None]:
+    user = _current_user()
+    if not user:
+        return None, (jsonify({"error": "Authentication required"}), 401)
+    return user, None
+
+
+def _booking_accessible(booking: dict, user_id: int | None = None) -> bool:
+    uid = user_id if user_id is not None else session.get("user_id")
+    return bool(uid and booking.get("userid") == uid)
+
+
 def _attempt_refid(share_id: str, attempt: int) -> str:
     """Return a non-secret, deterministic identifier for one payment attempt."""
     return f"{share_id}:attempt:{attempt}"
+
+
+def _client_reference_id(booking_id: str, share_id: str, attempt: int) -> str:
+    """Return a deterministic client_reference_id tying Stripe objects to a share attempt."""
+    return f"{booking_id}:{share_id}:attempt:{attempt}"
+
+
+def _parse_client_reference_id(client_ref: str | None) -> tuple[str | None, str | None, int | None]:
+    """Parse '<booking_id>:<share_id>:attempt:<n>' safely."""
+    if not isinstance(client_ref, str):
+        return None, None, None
+    match = re.match(r"^([^:]+):([^:]+):attempt:(\d+)$", client_ref.strip())
+    if not match:
+        return None, None, None
+    return match.group(1), match.group(2), int(match.group(3))
+
+
+def _deactivate_payment_link(client: stripe.StripeClient | None, plink_id: str | None) -> bool:
+    """Deactivate a superseded or cancelled Stripe Payment Link safely."""
+    if not client or not plink_id:
+        return False
+    try:
+        client.v1.payment_links.update(plink_id, params={"active": False})
+        return True
+    except stripe.StripeError as exc:
+        app.logger.warning("Could not deactivate payment link (%s)", type(exc).__name__)
+        return False
 
 
 def _append_activity(booking: dict, message: str, status: str = "info", event_id: str | None = None) -> None:
@@ -66,16 +176,21 @@ def _ensure_booking_shape(booking: dict) -> None:
     """Backfill fields for bookings created by earlier versions."""
     booking.setdefault("status", "open")
     booking.setdefault("deleted", False)
+    booking.setdefault("capture_method", "automatic")
     booking.setdefault("activity", [])
+    currency = booking.get("currency", "usd")
     for share in booking.get("shares", []):
         attempt = int(share.get("attempts", 1))
         share.setdefault("weight", 1)
+        share.setdefault("creditedcents", 0)
+        share.setdefault("creditedformatted", _format_minor_units(int(share["creditedcents"]), currency))
         share.setdefault("attempt_records", [
             {
                 "attempt": attempt,
                 "refid": _attempt_refid(share["shareid"], attempt),
                 "status": share.get("status", "pending"),
                 "superseded": False,
+                "payment_link_id": share.get("payment_link_id"),
             }
         ])
 
@@ -112,9 +227,6 @@ def _save_state() -> None:
         app.logger.warning("Failed to persist state file.")
 
 
-_load_state()
-
-
 def _is_stripe_configured() -> bool:
     return bool(
         STRIPE_SECRET_KEY
@@ -124,7 +236,100 @@ def _is_stripe_configured() -> bool:
 
 
 def _is_webhook_configured() -> bool:
-    return bool(STRIPE_WEBHOOK_SECRET and STRIPE_WEBHOOK_SECRET != "whsec_replace_me")
+    return bool(
+        STRIPE_WEBHOOK_SECRET
+        and STRIPE_WEBHOOK_SECRET.startswith("whsec_")
+        and STRIPE_WEBHOOK_SECRET != "whsec_replace_me"
+    )
+
+
+def _is_smtp_configured() -> bool:
+    return bool(SMTP_HOST and SMTP_FROM)
+
+
+def _valid_email(addr: str) -> bool:
+    return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", addr.strip()))
+
+
+def _build_reminder(booking: dict, share: dict) -> tuple[str, str]:
+    title = booking["title"]
+    amount = share["amountformatted"]
+    name = share["name"]
+    url = share["paymenturl"]
+    subject = f"Payment reminder: {title} — {amount}"
+    body = (
+        f"Hi {name},\n\n"
+        f"Friendly reminder to complete your {amount} share for \"{title}\".\n"
+        f"Complete your payment via Stripe here:\n{url}\n\n"
+        f"The group booking locks automatically once all participant shares are paid."
+    )
+    return subject, body
+
+
+def _mailto_url(to_addr: str, subject: str, body: str) -> str:
+    return f"mailto:{quote(to_addr, safe='@')}?subject={quote(subject, safe='')}&body={quote(body, safe='')}"
+
+
+def _send_reminder_email(to_addr: str, subject: str, body: str) -> str:
+    if not _is_smtp_configured():
+        return "fallback"
+    msg = EmailMessage()
+    msg["From"] = SMTP_FROM
+    msg["To"] = to_addr
+    msg["Subject"] = subject
+    msg.set_content(body)
+    try:
+        if SMTP_PORT == 465:
+            with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=10) as server:
+                if SMTP_USER and SMTP_PASS:
+                    server.login(SMTP_USER, SMTP_PASS)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10) as server:
+                if SMTP_PORT != 25:
+                    server.starttls()
+                if SMTP_USER and SMTP_PASS:
+                    server.login(SMTP_USER, SMTP_PASS)
+                server.send_message(msg)
+        return "sent"
+    except (smtplib.SMTPException, OSError) as exc:
+        app.logger.warning("SMTP reminder failed (%s); using mailto fallback.", type(exc).__name__)
+        return "fallback"
+
+
+def _dispatch_reminder(booking_id: str, share_id: str) -> dict | None:
+    with _store_lock:
+        booking = BOOKINGS.get(booking_id)
+        share = next((s for s in booking["shares"] if s["shareid"] == share_id), None) if booking else None
+        if not booking or not share:
+            return None
+        to_addr = str(share.get("email", "")).strip()
+        subject, body = _build_reminder(booking, share)
+        share_name = share["name"]
+
+    status = _send_reminder_email(to_addr, subject, body)
+    mailto = _mailto_url(to_addr, subject, body)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    with _store_lock:
+        current = BOOKINGS.get(booking_id)
+        current_share = next((s for s in current["shares"] if s["shareid"] == share_id), None) if current else None
+        if current and current_share:
+            count = int(current_share.get("reminder_count", 0)) + 1
+            current_share["reminder_count"] = count
+            current_share["last_reminded_at"] = now_iso
+            verb = "emailed" if status == "sent" else "drafted (SMTP not configured)"
+            _append_activity(current, f"Reminder {verb} to {share_name} ({count}x).", "info")
+            _save_state()
+
+    result = {
+        "shareid": share_id,
+        "name": share_name,
+        "status": status,
+    }
+    if status == "fallback":
+        result["mailto_url"] = mailto
+    return result
 
 
 def _get_stripe_client() -> stripe.StripeClient:
@@ -159,6 +364,9 @@ def _format_minor_units(amount_minor: int, currency: str) -> str:
         return f"{amount_minor} {cur}"
     major = Decimal(amount_minor) / Decimal("100")
     return f"{major:.2f} {cur}"
+
+
+_load_state()
 
 
 def split_integer_cents(total_cents: int, member_count: int) -> list[int]:
@@ -196,9 +404,18 @@ def _serialize_booking(booking: dict) -> dict:
     _ensure_booking_shape(booking)
     shares = booking["shares"]
     paid_count = sum(1 for s in shares if s["status"] == "paid")
+    authorized_count = sum(1 for s in shares if s["status"] == "authorized")
     failed_count = sum(1 for s in shares if s["status"] == "failed")
     total_shares = len(shares)
     locked = total_shares > 0 and paid_count == total_shares
+    hidden_keys = {
+        "customerid",
+        "stripeobjectid",
+        "attempt_records",
+        "payment_link_id",
+        "payment_intent_id",
+        "credit_records",
+    }
 
     return {
         "bookingid": booking["bookingid"],
@@ -207,13 +424,15 @@ def _serialize_booking(booking: dict) -> dict:
         "totalcents": booking["totalcents"],
         "currency": booking["currency"],
         "mode": booking["mode"],
+        "capture_method": booking.get("capture_method", "automatic"),
         "createdat": booking["createdat"],
         "status": "settled" if locked else "open",
         "shares": [
-            {key: value for key, value in share.items() if key not in {"customerid", "stripeobjectid", "attempt_records"}}
+            {key: value for key, value in share.items() if key not in hidden_keys}
             for share in shares
         ],
         "paidcount": paid_count,
+        "authorizedcount": authorized_count,
         "failedcount": failed_count,
         "totalshares": total_shares,
         "locked": locked,
@@ -233,9 +452,22 @@ def _create_stripe_share_payment(
     attempt: int = 1,
     member_email: str = "",
     customer_id: str | None = None,
+    capture_method: str = "automatic",
 ) -> tuple[str, str, str | None]:
     currency = currency.lower()
-    metadata = {"bookingid": booking_id, "shareid": share_id, "attempt": str(attempt)}
+    attempt_ref = _attempt_refid(share_id, attempt)
+    client_ref = _client_reference_id(booking_id, share_id, attempt)
+    metadata = {
+        "booking_id": booking_id,
+        "bookingid": booking_id,
+        "share_id": share_id,
+        "shareid": share_id,
+        "attempt_ref": attempt_ref,
+        "attempt": str(attempt),
+    }
+    pi_data: dict = {"metadata": metadata}
+    if capture_method == "manual":
+        pi_data["capture_method"] = "manual"
     item_name = f"{title} - {member_name}"
     idem_base = f"{booking_id}:{share_id}:attempt:{attempt}"
 
@@ -244,7 +476,7 @@ def _create_stripe_share_payment(
             params={
                 "name": member_name,
                 "email": member_email,
-                "metadata": {"bookingid": booking_id, "shareid": share_id},
+                "metadata": {"booking_id": booking_id, "bookingid": booking_id, "share_id": share_id, "shareid": share_id},
             },
             options={"idempotency_key": f"{booking_id}:{share_id}:customer"},
         )
@@ -255,6 +487,7 @@ def _create_stripe_share_payment(
             "mode": "payment",
             "locale": "auto",
             "adaptive_pricing": {"enabled": False},
+            "client_reference_id": client_ref,
             "line_items": [
                 {
                     "price_data": {
@@ -268,7 +501,7 @@ def _create_stripe_share_payment(
             "success_url": f"{APP_BASE_URL}/?booking_id={booking_id}&session_id={{CHECKOUT_SESSION_ID}}",
             "cancel_url": f"{APP_BASE_URL}/?booking_id={booking_id}&canceled=1",
             "metadata": metadata,
-            "payment_intent_data": {"metadata": metadata},
+            "payment_intent_data": pi_data,
         }
         if customer_id:
             params["customer"] = customer_id
@@ -292,23 +525,145 @@ def _create_stripe_share_payment(
     link_params: dict = {
         "line_items": [{"price": price.id, "quantity": 1}],
         "metadata": metadata,
-        "payment_intent_data": {"metadata": metadata},
+        "payment_intent_data": pi_data,
         "after_completion": {
             "type": "redirect",
             "redirect": {"url": f"{APP_BASE_URL}/?booking_id={booking_id}"},
         },
+        "customer_creation": "if_required",
     }
-    link_params["customer_creation"] = "if_required"
     payment_link = client.v1.payment_links.create(
         params=link_params,
         options={"idempotency_key": f"{idem_base}:link"},
     )
-    return payment_link.url, payment_link.id, customer_id
+    sep = "&" if "?" in payment_link.url else "?"
+    url_with_ref = f"{payment_link.url}{sep}client_reference_id={client_ref}"
+    return url_with_ref, payment_link.id, customer_id
 
 
 @app.get("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", google_client_id=GOOGLE_CLIENT_ID)
+
+
+@app.post("/api/auth/register")
+def auth_register():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name", "")).strip()
+    email = str(data.get("email", "")).strip().lower()
+    phone = str(data.get("phone", "")).strip()
+    password = str(data.get("password", ""))
+
+    if not name:
+        return jsonify({"error": "Name is required"}), 400
+    if not email or "@" not in email or "." not in email.split("@")[-1]:
+        return jsonify({"error": "A valid email is required"}), 400
+    if len(password) < 6:
+        return jsonify({"error": "Password must be at least 6 characters"}), 400
+
+    pw_hash = generate_password_hash(password)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        with _get_db_conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO users (name, email, phone, password_hash, google_sub, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (name, email, phone, pw_hash, None, now_iso),
+            )
+            conn.commit()
+            user_row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "An account with that email already exists"}), 409
+
+    session["user_id"] = user_row["id"]
+    return jsonify({"user": _serialize_user(user_row)}), 201
+
+
+@app.post("/api/auth/login")
+def auth_login():
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email", "")).strip().lower()
+    password = str(data.get("password", ""))
+
+    if not email or not password:
+        return jsonify({"error": "Email and password are required"}), 400
+
+    with _get_db_conn() as conn:
+        user_row = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+
+    if not user_row or not check_password_hash(user_row["password_hash"], password):
+        return jsonify({"error": "Invalid email or password"}), 401
+
+    session["user_id"] = user_row["id"]
+    return jsonify({"user": _serialize_user(user_row)}), 200
+
+
+@app.post("/api/auth/google")
+def auth_google():
+    if not GOOGLE_CLIENT_ID:
+        return jsonify({"error": "Google Sign-In is not configured on this server"}), 503
+
+    data = request.get_json(silent=True) or {}
+    id_token = str(data.get("id_token") or data.get("credential") or "").strip()
+    if not id_token:
+        return jsonify({"error": "id_token is required"}), 400
+
+    try:
+        resp = requests.get(
+            "https://oauth2.googleapis.com/tokeninfo",
+            params={"id_token": id_token},
+            timeout=5,
+        )
+    except requests.RequestException:
+        return jsonify({"error": "Unable to verify Google token"}), 502
+
+    if not resp.ok:
+        return jsonify({"error": "Invalid Google ID token"}), 401
+
+    info = resp.json()
+    if info.get("aud") != GOOGLE_CLIENT_ID:
+        return jsonify({"error": "Google token audience mismatch"}), 401
+    if str(info.get("email_verified", "")).lower() != "true":
+        return jsonify({"error": "Google email is not verified"}), 401
+
+    google_sub = str(info.get("sub", "")).strip()
+    email = str(info.get("email", "")).strip().lower()
+    name = str(info.get("name", "")).strip() or email.split("@")[0]
+    if not google_sub or not email:
+        return jsonify({"error": "Google token missing required profile claims"}), 400
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _get_db_conn() as conn:
+        user_row = conn.execute(
+            "SELECT * FROM users WHERE google_sub = ? OR email = ?",
+            (google_sub, email),
+        ).fetchone()
+        if user_row:
+            if not user_row["google_sub"]:
+                conn.execute("UPDATE users SET google_sub = ? WHERE id = ?", (google_sub, user_row["id"]))
+                conn.commit()
+                user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_row["id"],)).fetchone()
+        else:
+            pw_hash = generate_password_hash(uuid.uuid4().hex)
+            cur = conn.execute(
+                "INSERT INTO users (name, email, phone, password_hash, google_sub, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (name, email, "", pw_hash, google_sub, now_iso),
+            )
+            conn.commit()
+            user_row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+
+    session["user_id"] = user_row["id"]
+    return jsonify({"user": _serialize_user(user_row)}), 200
+
+
+@app.post("/api/auth/logout")
+def auth_logout():
+    session.pop("user_id", None)
+    return jsonify({"ok": True}), 200
+
+
+@app.get("/api/auth/me")
+def auth_me():
+    return jsonify({"user": _current_user(), "google_enabled": bool(GOOGLE_CLIENT_ID)}), 200
 
 
 @app.get("/api/health")
@@ -319,6 +674,7 @@ def health():
     return jsonify(
         {
             "ok": True,
+            "sandbox_mode": True,
             "stripe_configured": _is_stripe_configured(),
             "webhook_secret_configured": _is_webhook_configured(),
             "active_bookings": booking_count,
@@ -329,6 +685,9 @@ def health():
 
 @app.post("/api/splits")
 def create_split():
+    user, err = _require_auth()
+    if err:
+        return err
     data = request.get_json(silent=True) or {}
 
     title = str(data.get("title", "")).strip()
@@ -344,6 +703,9 @@ def create_split():
     mode = str(data.get("mode", "checkout")).strip().lower()
     if mode not in {"checkout", "link"}:
         return jsonify({"error": "mode must be 'checkout' or 'link'"}), 400
+
+    manual_capture = bool(data.get("manual_capture", False)) or str(data.get("capture_method", "")).strip().lower() == "manual"
+    capture_method = "manual" if manual_capture else "automatic"
 
     raw_members = data.get("members")
     if not isinstance(raw_members, list) or not raw_members:
@@ -398,8 +760,8 @@ def create_split():
     shares: list[dict] = []
 
     try:
-        for idx, (member_name, member_email, share_cents) in enumerate(
-            zip(members, emails, share_amounts), start=1
+        for idx, (member_name, member_email, member_weight, share_cents) in enumerate(
+            zip(members, emails, weights, share_amounts), start=1
         ):
             share_id = f"sh_{idx}_{uuid.uuid4().hex[:8]}"
             payment_url, stripe_object_id, customer_id = _create_stripe_share_payment(
@@ -413,19 +775,25 @@ def create_split():
                 share_id=share_id,
                 attempt=1,
                 member_email=member_email,
+                capture_method=capture_method,
             )
+            plink_id = stripe_object_id if mode == "link" else None
             shares.append(
                 {
                     "shareid": share_id,
                     "name": member_name,
                     "email": member_email,
                     "customerid": customer_id,
+                    "weight": float(member_weight),
                     "amountcents": share_cents,
                     "amountformatted": _format_minor_units(share_cents, currency),
+                    "creditedcents": 0,
+                    "creditedformatted": _format_minor_units(0, currency),
                     "status": "pending",
                     "attempts": 1,
                     "paymenturl": payment_url,
                     "stripeobjectid": stripe_object_id,
+                    "payment_link_id": plink_id,
                 }
             )
     except stripe.StripeError as exc:
@@ -434,18 +802,28 @@ def create_split():
 
     booking = {
         "bookingid": booking_id,
+        "userid": session.get("user_id"),
         "title": title,
         "totalamount": _format_minor_units(total_cents, currency),
         "totalcents": total_cents,
         "currency": currency,
         "mode": mode,
+        "capture_method": capture_method,
         "createdat": created_at.isoformat(),
         "shares": shares,
     }
 
     with _store_lock:
         for share in shares:
-            share["attempt_records"] = [{"attempt": 1, "refid": _attempt_refid(share["shareid"], 1), "status": "pending", "superseded": False}]
+            share["attempt_records"] = [
+                {
+                    "attempt": 1,
+                    "refid": _attempt_refid(share["shareid"], 1),
+                    "status": "pending",
+                    "superseded": False,
+                    "payment_link_id": share.get("payment_link_id"),
+                }
+            ]
         BOOKINGS[booking_id] = booking
         _save_state()
         payload = _serialize_booking(booking)
@@ -455,11 +833,15 @@ def create_split():
 
 @app.get("/api/bookings")
 def list_bookings():
+    user, err = _require_auth()
+    if err:
+        return err
+    uid = user["id"]
     with _store_lock:
         bookings = [
             _serialize_booking(booking)
             for booking in BOOKINGS.values()
-            if not booking.get("deleted", False)
+            if not booking.get("deleted", False) and booking.get("userid") == uid
         ]
     bookings.sort(key=lambda booking: booking["createdat"], reverse=True)
     return jsonify(
@@ -483,27 +865,241 @@ def list_bookings():
 
 @app.delete("/api/bookings/<bookingid>")
 def delete_booking(bookingid: str):
+    user, err = _require_auth()
+    if err:
+        return err
+    plink_ids: set[str] = set()
+    hold_pi_ids: set[str] = set()
     with _store_lock:
         booking = BOOKINGS.get(bookingid)
         if not booking or booking.get("deleted", False):
             return jsonify({"error": "Booking not found"}), 404
+        if not _booking_accessible(booking, user["id"]):
+            return jsonify({"error": "Forbidden: booking belongs to another user"}), 403
         paid_count = sum(1 for share in booking["shares"] if share["status"] == "paid")
         if paid_count > 0:
             return jsonify({"error": "Cannot delete a split after any share has been paid"}), 409
+        for share in booking["shares"]:
+            if share.get("payment_link_id"):
+                plink_ids.add(share["payment_link_id"])
+            for rec in share.get("attempt_records", []):
+                if rec.get("payment_link_id"):
+                    plink_ids.add(rec["payment_link_id"])
+            if share.get("status") == "authorized" and share.get("payment_intent_id"):
+                hold_pi_ids.add(share["payment_intent_id"])
         booking["deleted"] = True
         _save_state()
+
+    try:
+        client = _get_stripe_client()
+    except RuntimeError:
+        client = None
+
+    if client:
+        for plink_id in plink_ids:
+            _deactivate_payment_link(client, plink_id)
+        for pi_id in hold_pi_ids:
+            try:
+                client.v1.payment_intents.cancel(pi_id)
+            except stripe.StripeError as exc:
+                app.logger.warning("Could not cancel uncaptured hold (%s)", type(exc).__name__)
+
     return jsonify({"bookingid": bookingid, "deleted": True}), 200
+
+
+@app.patch("/api/bookings/<bookingid>")
+def update_booking(bookingid: str):
+    """Edit an unpaid split (paidcount == 0), superseding prior share links."""
+    user, err = _require_auth()
+    if err:
+        return err
+
+    data = request.get_json(silent=True) or {}
+    with _store_lock:
+        booking = BOOKINGS.get(bookingid)
+        if not booking or booking.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        if not _booking_accessible(booking, user["id"]):
+            return jsonify({"error": "Forbidden: booking belongs to another user"}), 403
+        paid_count = sum(1 for share in booking["shares"] if share["status"] == "paid")
+        if paid_count > 0:
+            return jsonify({"error": "Cannot edit a split after any share has been paid"}), 409
+
+        title = str(data.get("title", booking["title"])).strip()
+        if not title:
+            return jsonify({"error": "title is required"}), 400
+        if len(title) > 120:
+            return jsonify({"error": "title must be 120 characters or fewer"}), 400
+
+        currency = str(data.get("currency", booking["currency"])).strip().lower()
+        if currency not in SUPPORTED_CURRENCIES:
+            return jsonify({"error": "currency must be one of USD, EUR, GBP, SGD, CAD, or AUD"}), 400
+
+        mode = str(data.get("mode", booking["mode"])).strip().lower()
+        if mode not in {"checkout", "link"}:
+            return jsonify({"error": "mode must be 'checkout' or 'link'"}), 400
+
+        if "manual_capture" in data or "capture_method" in data:
+            manual_capture = bool(data.get("manual_capture", False)) or str(data.get("capture_method", "")).strip().lower() == "manual"
+            capture_method = "manual" if manual_capture else "automatic"
+        else:
+            capture_method = booking.get("capture_method", "automatic")
+
+        old_plink_ids: set[str] = set()
+        for old_share in booking["shares"]:
+            if old_share.get("payment_link_id"):
+                old_plink_ids.add(old_share["payment_link_id"])
+            for rec in old_share.get("attempt_records", []):
+                if rec.get("payment_link_id"):
+                    old_plink_ids.add(rec["payment_link_id"])
+
+        raw_members = data.get("members")
+        if not isinstance(raw_members, list) or not raw_members:
+            return jsonify({"error": "members must be a non-empty list"}), 400
+
+        members: list[str] = []
+        emails: list[str] = []
+        weights: list[Decimal] = []
+        for item in raw_members:
+            if isinstance(item, dict):
+                name = str(item.get("name", "")).strip()
+                email = str(item.get("email", "")).strip()
+                raw_weight = item.get("weight", 1)
+            else:
+                name = str(item).strip()
+                email = ""
+                raw_weight = 1
+            if name:
+                if email and ("@" not in email or "." not in email.split("@")[-1]):
+                    return jsonify({"error": f"Invalid email for member '{name}'"}), 400
+                try:
+                    weight = Decimal(str(raw_weight))
+                except (InvalidOperation, ValueError, TypeError):
+                    return jsonify({"error": f"Invalid weight for member '{name}'"}), 400
+                if weight <= 0:
+                    return jsonify({"error": f"Weight for member '{name}' must be positive"}), 400
+                members.append(name)
+                emails.append(email)
+                weights.append(weight)
+        if not members:
+            return jsonify({"error": "At least one non-empty member name is required"}), 400
+
+        raw_total = data.get("totalamount", data.get("total_amount"))
+        try:
+            total_cents = _to_minor_units(raw_total, currency)
+            share_amounts = split_weighted_cents(total_cents, weights)
+            min_minor = CURRENCY_MIN_MINOR.get(currency, 50)
+            if any(amt < min_minor for amt in share_amounts):
+                raise ValueError(
+                    f"Each share must be at least {_format_minor_units(min_minor, currency)} to meet Stripe minimum charge rules."
+                )
+            client = _get_stripe_client()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except RuntimeError:
+            return jsonify({"error": "Stripe is not configured. Set valid server-side credentials."}), 503
+
+        edit_rev = int(booking.get("edit_rev", 0)) + 1
+
+    # Create fresh Stripe payment surfaces for the edited shares
+    new_shares: list[dict] = []
+    try:
+        for idx, (member_name, member_email, member_weight, share_cents) in enumerate(
+            zip(members, emails, weights, share_amounts), start=1
+        ):
+            share_id = f"sh_{idx}_r{edit_rev}_{uuid.uuid4().hex[:6]}"
+            payment_url, stripe_object_id, customer_id = _create_stripe_share_payment(
+                client=client,
+                mode=mode,
+                title=title,
+                currency=currency,
+                share_cents=share_cents,
+                member_name=member_name,
+                booking_id=bookingid,
+                share_id=share_id,
+                attempt=1,
+                member_email=member_email,
+                capture_method=capture_method,
+            )
+            plink_id = stripe_object_id if mode == "link" else None
+            new_shares.append(
+                {
+                    "shareid": share_id,
+                    "name": member_name,
+                    "email": member_email,
+                    "customerid": customer_id,
+                    "weight": float(member_weight),
+                    "amountcents": share_cents,
+                    "amountformatted": _format_minor_units(share_cents, currency),
+                    "creditedcents": 0,
+                    "creditedformatted": _format_minor_units(0, currency),
+                    "status": "pending",
+                    "attempts": 1,
+                    "paymenturl": payment_url,
+                    "stripeobjectid": stripe_object_id,
+                    "payment_link_id": plink_id,
+                    "attempt_records": [
+                        {
+                            "attempt": 1,
+                            "refid": _attempt_refid(share_id, 1),
+                            "status": "pending",
+                            "superseded": False,
+                            "payment_link_id": plink_id,
+                        }
+                    ],
+                }
+            )
+    except stripe.StripeError as exc:
+        app.logger.error("Stripe API error editing split (%s)", type(exc).__name__)
+        return jsonify({"error": "Stripe could not create updated payment links. Try again."}), 502
+
+    for old_plink in old_plink_ids:
+        _deactivate_payment_link(client, old_plink)
+
+    with _store_lock:
+        current = BOOKINGS.get(bookingid)
+        if not current or current.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        if sum(1 for s in current["shares"] if s["status"] == "paid") > 0:
+            return jsonify({"error": "Cannot edit a split after any share has been paid"}), 409
+
+        superseded_ids = current.setdefault("superseded_share_ids", [])
+        for old_share in current["shares"]:
+            superseded_ids.append(old_share["shareid"])
+            for rec in old_share.get("attempt_records", []):
+                rec["superseded"] = True
+                if rec.get("payment_link_id"):
+                    rec["deactivated"] = True
+
+        current["edit_rev"] = edit_rev
+        current["title"] = title
+        current["totalamount"] = _format_minor_units(total_cents, currency)
+        current["totalcents"] = total_cents
+        current["currency"] = currency
+        current["mode"] = mode
+        current["capture_method"] = capture_method
+        current["shares"] = new_shares
+        _append_activity(current, f"Split edited (rev {edit_rev}); prior unpaid links superseded.", "info")
+        _save_state()
+        payload = _serialize_booking(current)
+
+    return jsonify(payload), 200
 
 
 @app.post("/api/shares/<shareid>/reissue")
 def reissue_share_link_by_share(shareid: str):
     """Reissue a share using its globally unique share id."""
+    user, err = _require_auth()
+    if err:
+        return err
     with _store_lock:
         booking_id = next(
             (
                 booking["bookingid"]
                 for booking in BOOKINGS.values()
-                if any(share["shareid"] == shareid for share in booking["shares"])
+                if not booking.get("deleted", False)
+                and _booking_accessible(booking, user["id"])
+                and any(share["shareid"] == shareid for share in booking["shares"])
             ),
             None,
         )
@@ -514,12 +1110,17 @@ def reissue_share_link_by_share(shareid: str):
 
 @app.post("/api/bookings/<bookingid>/shares/<shareid>/reissue")
 def reissue_share_link(bookingid: str, shareid: str):
+    user, err = _require_auth()
+    if err:
+        return err
     # Keep this lock through the Stripe request so concurrent reissues cannot
     # create multiple live surfaces with the same attempt number.
     with _store_lock:
         booking = BOOKINGS.get(bookingid)
         if not booking or booking.get("deleted", False):
             return jsonify({"error": "Booking not found"}), 404
+        if not _booking_accessible(booking, user["id"]):
+            return jsonify({"error": "Forbidden: booking belongs to another user"}), 403
         serialized = _serialize_booking(booking)
         if serialized["locked"]:
             return jsonify({"error": "Booking is already locked"}), 400
@@ -540,6 +1141,8 @@ def reissue_share_link(bookingid: str, shareid: str):
         mode = booking["mode"]
         title = booking["title"]
         currency = booking["currency"]
+        capture_method = booking.get("capture_method", "automatic")
+        prev_plink_id = target_share.get("payment_link_id") if mode == "link" else None
         if currency not in SUPPORTED_CURRENCIES:
             return jsonify({"error": "Cannot reissue a split created with an unsupported currency"}), 409
 
@@ -549,7 +1152,7 @@ def reissue_share_link(bookingid: str, shareid: str):
                 record["superseded"] = True
         target_share["attempts"] = next_attempt
         target_share["status"] = "pending"
-        records.append({"attempt": next_attempt, "refid": _attempt_refid(shareid, next_attempt), "status": "creating", "superseded": False})
+        records.append({"attempt": next_attempt, "refid": _attempt_refid(shareid, next_attempt), "status": "creating", "superseded": False, "payment_link_id": None})
         _save_state()
 
     try:
@@ -566,6 +1169,7 @@ def reissue_share_link(bookingid: str, shareid: str):
             attempt=next_attempt,
             member_email=share_email,
             customer_id=customer_id,
+            capture_method=capture_method,
         )
     except RuntimeError:
         with _store_lock:
@@ -583,6 +1187,9 @@ def reissue_share_link(bookingid: str, shareid: str):
         app.logger.error("Stripe API error reissuing share (%s)", type(exc).__name__)
         return jsonify({"error": "Stripe could not create a replacement payment surface. Try again."}), 502
 
+    deactivated_prev = _deactivate_payment_link(client, prev_plink_id) if prev_plink_id else False
+    new_plink_id = stripe_object_id if mode == "link" else None
+
     with _store_lock:
         current_booking = BOOKINGS.get(bookingid)
         current_share = next((s for s in current_booking["shares"] if s["shareid"] == shareid), None) if current_booking else None
@@ -590,11 +1197,15 @@ def reissue_share_link(bookingid: str, shareid: str):
             return jsonify({"error": "The payment attempt was superseded before it could be saved"}), 409
         current_share["paymenturl"] = payment_url
         current_share["stripeobjectid"] = stripe_object_id
+        current_share["payment_link_id"] = new_plink_id
         if customer_id:
             current_share["customerid"] = customer_id
-        record = next((r for r in current_share.get("attempt_records", []) if r.get("attempt") == next_attempt), None)
-        if record:
-            record["status"] = "pending"
+        for record in current_share.get("attempt_records", []):
+            if record.get("attempt") == next_attempt:
+                record["status"] = "pending"
+                record["payment_link_id"] = new_plink_id
+            elif deactivated_prev and record.get("payment_link_id") == prev_plink_id:
+                record["deactivated"] = True
         _append_activity(current_booking, f"Replacement payment surface created for share {shareid}.", "info")
         _save_state()
         payload = _serialize_booking(current_booking)
@@ -602,14 +1213,689 @@ def reissue_share_link(bookingid: str, shareid: str):
     return jsonify(payload), 200
 
 
-@app.get("/api/bookings/<bookingid>")
-def get_booking(bookingid: str):
+@app.post("/api/bookings/<bookingid>/capture")
+def capture_booking_holds(bookingid: str):
+    """Capture all authorized PaymentIntents for a manual-capture booking."""
+    user, err = _require_auth()
+    if err:
+        return err
+
     with _store_lock:
         booking = BOOKINGS.get(bookingid)
         if not booking or booking.get("deleted", False):
             return jsonify({"error": "Booking not found"}), 404
+        if not _booking_accessible(booking, user["id"]):
+            return jsonify({"error": "Forbidden: booking belongs to another user"}), 403
+        if booking.get("capture_method") != "manual":
+            return jsonify({"error": "Booking does not use manual capture"}), 400
+        authorized_shares = [
+            (s["shareid"], s["name"], s.get("attempts", 1), s.get("payment_intent_id"), s.get("stripeobjectid"))
+            for s in booking["shares"]
+            if s["status"] == "authorized"
+        ]
+        mode = booking["mode"]
+
+    if not authorized_shares:
+        return jsonify({"error": "No authorized holds are ready to capture"}), 400
+
+    try:
+        client = _get_stripe_client()
+    except RuntimeError:
+        return jsonify({"error": "Stripe is not configured. Set valid server-side credentials."}), 503
+
+    captured_ids: dict[str, str] = {}
+    for share_id, member_name, attempt, pi_id, obj_id in authorized_shares:
+        try:
+            resolved_pi = pi_id
+            if not resolved_pi and mode == "checkout" and obj_id:
+                sess = client.v1.checkout.sessions.retrieve(obj_id)
+                raw_pi = getattr(sess, "payment_intent", None)
+                resolved_pi = raw_pi.id if hasattr(raw_pi, "id") else raw_pi
+            if not resolved_pi:
+                return jsonify({"error": f"Missing PaymentIntent for authorized share {member_name}"}), 409
+            client.v1.payment_intents.capture(
+                resolved_pi,
+                options={"idempotency_key": f"{bookingid}:{share_id}:capture:{attempt}"},
+            )
+            captured_ids[share_id] = resolved_pi
+        except stripe.StripeError as exc:
+            app.logger.error("Stripe capture error (%s)", type(exc).__name__)
+            return jsonify({"error": f"Stripe could not capture hold for {member_name}."}), 502
+
+    with _store_lock:
+        current = BOOKINGS.get(bookingid)
+        if not current or current.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        for share in current["shares"]:
+            sid = share["shareid"]
+            if sid in captured_ids:
+                share["status"] = "paid"
+                share["payment_intent_id"] = captured_ids[sid]
+                _append_activity(current, f"Captured authorized hold for {share['name']}.", "paid")
+        _save_state()
+        payload = _serialize_booking(current)
+
+    return jsonify(payload), 200
+
+
+@app.post("/api/bookings/<bookingid>/cancel-holds")
+def cancel_booking_holds(bookingid: str):
+    """Cancel uncaptured authorized holds for a manual-capture booking."""
+    user, err = _require_auth()
+    if err:
+        return err
+
+    with _store_lock:
+        booking = BOOKINGS.get(bookingid)
+        if not booking or booking.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        if not _booking_accessible(booking, user["id"]):
+            return jsonify({"error": "Forbidden: booking belongs to another user"}), 403
+        if booking.get("capture_method") != "manual":
+            return jsonify({"error": "Booking does not use manual capture"}), 400
+        if any(s["status"] == "paid" for s in booking["shares"]):
+            return jsonify({"error": "Cannot cancel holds after shares have been captured"}), 409
+        authorized_shares = [
+            (s["shareid"], s["name"], s.get("attempts", 1), s.get("payment_intent_id"), s.get("stripeobjectid"))
+            for s in booking["shares"]
+            if s["status"] == "authorized"
+        ]
+        mode = booking["mode"]
+
+    if not authorized_shares:
+        return jsonify({"error": "No authorized holds to release"}), 400
+
+    try:
+        client = _get_stripe_client()
+    except RuntimeError:
+        return jsonify({"error": "Stripe is not configured. Set valid server-side credentials."}), 503
+
+    canceled_ids: set[str] = set()
+    for share_id, member_name, attempt, pi_id, obj_id in authorized_shares:
+        try:
+            resolved_pi = pi_id
+            if not resolved_pi and mode == "checkout" and obj_id:
+                sess = client.v1.checkout.sessions.retrieve(obj_id)
+                raw_pi = getattr(sess, "payment_intent", None)
+                resolved_pi = raw_pi.id if hasattr(raw_pi, "id") else raw_pi
+            if resolved_pi:
+                client.v1.payment_intents.cancel(
+                    resolved_pi,
+                    options={"idempotency_key": f"{bookingid}:{share_id}:cancel:{attempt}"},
+                )
+            canceled_ids.add(share_id)
+        except stripe.StripeError as exc:
+            app.logger.error("Stripe cancel hold error (%s)", type(exc).__name__)
+            return jsonify({"error": f"Stripe could not release hold for {member_name}."}), 502
+
+    with _store_lock:
+        current = BOOKINGS.get(bookingid)
+        if not current or current.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        for share in current["shares"]:
+            if share["shareid"] in canceled_ids:
+                share["status"] = "canceled"
+                _append_activity(current, f"Released uncaptured hold for {share['name']}.", "info")
+        _save_state()
+        payload = _serialize_booking(current)
+
+    return jsonify(payload), 200
+
+
+@app.post("/api/bookings/<bookingid>/shares/<shareid>/credit")
+def credit_share_customer_balance(bookingid: str, shareid: str):
+    """Apply a negative Customer balance transaction credit for overpayments or adjustments."""
+    user, err = _require_auth()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+
+    with _store_lock:
+        booking = BOOKINGS.get(bookingid)
+        if not booking or booking.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        if not _booking_accessible(booking, user["id"]):
+            return jsonify({"error": "Forbidden: booking belongs to another user"}), 403
+        target_share = next((s for s in booking["shares"] if s["shareid"] == shareid), None)
+        if not target_share:
+            return jsonify({"error": "Share not found"}), 404
+
+        currency = booking["currency"]
+        try:
+            credit_cents = _to_minor_units(data.get("amount"), currency)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if credit_cents > booking["totalcents"]:
+            return jsonify({"error": "Credit amount cannot exceed total booking amount"}), 400
+
+        share_name = target_share["name"]
+        share_email = target_share.get("email", "")
+        customer_id = target_share.get("customerid")
+        credit_idx = len(target_share.get("credit_records", [])) + 1
+        title = booking["title"]
+
+    reason = str(data.get("reason", "")).strip()[:200] or f"Adjustment credit for {title} ({share_name})"
+
+    try:
+        client = _get_stripe_client()
+        if not customer_id:
+            cust_params: dict = {
+                "name": share_name,
+                "metadata": {
+                    "booking_id": bookingid,
+                    "bookingid": bookingid,
+                    "share_id": shareid,
+                    "shareid": shareid,
+                },
+            }
+            if share_email:
+                cust_params["email"] = share_email
+            customer = client.v1.customers.create(
+                params=cust_params,
+                options={"idempotency_key": f"{bookingid}:{shareid}:credit-customer"},
+            )
+            customer_id = customer.id
+
+        txn = client.v1.customers.balance_transactions.create(
+            customer_id,
+            params={
+                "amount": -credit_cents,
+                "currency": currency,
+                "description": reason,
+                "metadata": {
+                    "booking_id": bookingid,
+                    "bookingid": bookingid,
+                    "share_id": shareid,
+                    "shareid": shareid,
+                },
+            },
+            options={"idempotency_key": f"{bookingid}:{shareid}:credit:{credit_idx}"},
+        )
+    except RuntimeError:
+        return jsonify({"error": "Stripe is not configured. Set valid server-side credentials."}), 503
+    except stripe.StripeError as exc:
+        app.logger.error("Stripe customer credit error (%s)", type(exc).__name__)
+        return jsonify({"error": "Stripe could not record customer balance credit."}), 502
+
+    with _store_lock:
+        current = BOOKINGS.get(bookingid)
+        current_share = next((s for s in current["shares"] if s["shareid"] == shareid), None) if current else None
+        if not current_share:
+            return jsonify({"error": "Share not found"}), 404
+        current_share["customerid"] = customer_id
+        current_share.setdefault("credit_records", []).append(
+            {
+                "txn_id": getattr(txn, "id", None),
+                "amountcents": credit_cents,
+                "reason": reason,
+                "createdat": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+        new_credited = int(current_share.get("creditedcents", 0)) + credit_cents
+        current_share["creditedcents"] = new_credited
+        current_share["creditedformatted"] = _format_minor_units(new_credited, currency)
+        _append_activity(
+            current,
+            f"Applied {_format_minor_units(credit_cents, currency)} customer balance credit for {share_name}.",
+            "info",
+        )
+        _save_state()
+        payload = _serialize_booking(current)
+
+    return jsonify(payload), 200
+
+
+@app.get("/api/bookings/<bookingid>")
+def get_booking(bookingid: str):
+    user, err = _require_auth()
+    if err:
+        return err
+    with _store_lock:
+        booking = BOOKINGS.get(bookingid)
+        if not booking or booking.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        if not _booking_accessible(booking, user["id"]):
+            return jsonify({"error": "Forbidden: booking belongs to another user"}), 403
         payload = _serialize_booking(booking)
     return jsonify(payload), 200
+
+
+@app.post("/api/shares/<share_id>/remind")
+def remind_share(share_id: str):
+    user, err = _require_auth()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    provided_email = str(data.get("email", "")).strip().lower() if "email" in data else None
+
+    with _store_lock:
+        booking = next(
+            (
+                b for b in BOOKINGS.values()
+                if not b.get("deleted", False)
+                and _booking_accessible(b, user["id"])
+                and any(s["shareid"] == share_id for s in b["shares"])
+            ),
+            None,
+        )
+        if not booking:
+            return jsonify({"error": "Share not found"}), 404
+        target_share = next(s for s in booking["shares"] if s["shareid"] == share_id)
+        if target_share["status"] == "paid":
+            return jsonify({"error": "Share is already paid"}), 409
+        if provided_email is not None:
+            if not provided_email or not _valid_email(provided_email):
+                return jsonify({"error": "A valid email address is required"}), 400
+            target_share["email"] = provided_email
+            _save_state()
+        effective_email = str(target_share.get("email", "")).strip()
+        if not effective_email or not _valid_email(effective_email):
+            return jsonify({"error": "Participant has no email address"}), 400
+        booking_id = booking["bookingid"]
+
+    res = _dispatch_reminder(booking_id, share_id)
+    if not res:
+        return jsonify({"error": "Share not found"}), 404
+
+    with _store_lock:
+        serialized = _serialize_booking(BOOKINGS[booking_id])
+
+    resp_payload: dict = {
+        "status": res["status"],
+        "shareid": share_id,
+        "booking": serialized,
+    }
+    if "mailto_url" in res:
+        resp_payload["mailto_url"] = res["mailto_url"]
+    return jsonify(resp_payload), 200
+
+
+@app.post("/api/bookings/<booking_id>/remind-all")
+def remind_all_shares(booking_id: str):
+    user, err = _require_auth()
+    if err:
+        return err
+
+    with _store_lock:
+        booking = BOOKINGS.get(booking_id)
+        if not booking or booking.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        if not _booking_accessible(booking, user["id"]):
+            return jsonify({"error": "Forbidden: booking belongs to another user"}), 403
+        eligible_ids: list[str] = []
+        skipped: list[str] = []
+        for share in booking["shares"]:
+            if share["status"] == "paid":
+                continue
+            email_addr = str(share.get("email", "")).strip()
+            if email_addr and _valid_email(email_addr):
+                eligible_ids.append(share["shareid"])
+            else:
+                skipped.append(share["name"])
+
+    if not eligible_ids:
+        return jsonify({"error": "No unpaid shares with email addresses"}), 400
+
+    results = []
+    for sid in eligible_ids:
+        res = _dispatch_reminder(booking_id, sid)
+        if res:
+            results.append(res)
+
+    with _store_lock:
+        serialized = _serialize_booking(BOOKINGS[booking_id])
+
+    overall_status = "sent" if results and all(r["status"] == "sent" for r in results) else "fallback"
+    return jsonify(
+        {
+            "status": overall_status,
+            "results": results,
+            "skipped": skipped,
+            "booking": serialized,
+        }
+    ), 200
+
+
+def _deterministic_parse_split(prompt: str) -> dict:
+    """Deterministic fallback parser for natural-language split prompts."""
+    text = prompt.strip()
+    email_map: dict[str, str] = {}
+    email_pattern = r"([A-Za-z][A-Za-z'-]*)\s*[\(<:\[]?\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\s*[\)>\]]?"
+    for m in re.finditer(email_pattern, text):
+        email_map[m.group(1).strip().title()] = m.group(2).strip().lower()
+
+    text_wo = re.sub(
+        r"\s*[\(<\[]?\s*[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\s*[\)>\]]?",
+        "",
+        text,
+    )
+
+    currency = "usd"
+    symbol_map = {"$": "usd", "€": "eur", "£": "gbp", "S$": "sgd", "C$": "cad", "A$": "aud"}
+    for sym, cur in symbol_map.items():
+        if sym in text_wo:
+            currency = cur
+            break
+
+    cur_match = re.search(r"\b(usd|eur|gbp|sgd|cad|aud)\b", text_wo, re.IGNORECASE)
+    if cur_match:
+        currency = cur_match.group(1).lower()
+
+    amt_match = re.search(
+        r"(?:[$€£]|(?:usd|eur|gbp|sgd|cad|aud)\s*)?(\d+(?:\.\d{1,2})?)\s*(?:usd|eur|gbp|sgd|cad|aud)?",
+        text_wo,
+        re.IGNORECASE,
+    )
+    amount = amt_match.group(1) if amt_match else "100.00"
+
+    names: list[str] = []
+    people_match = re.search(
+        r"\b(?:between|among|for|with)\s+([A-Za-z0-9_ ,'-]+?)(?:[.;]|$|\b(?:where|and\s+\w+\s+pays|\w+\s+pays))",
+        text_wo,
+        re.IGNORECASE,
+    )
+    if people_match:
+        raw_people = people_match.group(1)
+        parts = re.split(r"\s*,\s*|\s+and\s+", raw_people)
+        names = [p.strip().title() for p in parts if p.strip() and p.strip().lower() != "and"]
+
+    if not names:
+        names = ["Alice", "Bob", "Charlie"]
+
+    pct_overrides: dict[str, float] = {}
+    for m in re.finditer(r"\b([A-Za-z0-9_]+)\s+(?:pays|gets|takes|covers)\s+(\d+(?:\.\d+)?)\s*%", text_wo, re.IGNORECASE):
+        who = m.group(1).strip().title()
+        pct = float(m.group(2))
+        if who in names and 0 < pct < 100:
+            pct_overrides[who] = pct
+
+    participants: list[dict] = []
+    if pct_overrides and len(pct_overrides) < len(names):
+        used_pct = sum(pct_overrides.values())
+        remaining_pct = max(1.0, 100.0 - used_pct)
+        other_count = len(names) - len(pct_overrides)
+        each_other = round(remaining_pct / other_count, 2)
+        for name in names:
+            participants.append({
+                "name": name,
+                "email": email_map.get(name, ""),
+                "weight": pct_overrides.get(name, each_other),
+            })
+    else:
+        for name in names:
+            participants.append({
+                "name": name,
+                "email": email_map.get(name, ""),
+                "weight": 1,
+            })
+
+    title = "Group Split"
+    title_match = re.search(
+        r"split\s+(?:[$€£]?\d+(?:\.\d{1,2})?\s*(?:usd|eur|gbp|sgd|cad|aud)?\s+)?(.+?)\s+\b(?:between|among|for|with)\b",
+        text_wo,
+        re.IGNORECASE,
+    )
+    if title_match:
+        candidate = title_match.group(1).strip(" -:;,.")
+        if candidate:
+            title = candidate[:80].title()
+
+    return {
+        "title": title,
+        "amount": amount,
+        "currency": currency if currency in SUPPORTED_CURRENCIES else "usd",
+        "participants": participants,
+        "source": "deterministic",
+    }
+
+
+def _normalize_parsed_split(parsed: dict, source: str) -> dict | None:
+    try:
+        title = str(parsed.get("title", "")).strip() or "Group Split"
+        currency = str(parsed.get("currency", "usd")).strip().lower()
+        if currency not in SUPPORTED_CURRENCIES:
+            currency = "usd"
+        amount = str(parsed.get("amount", "100.00")).strip()
+        Decimal(amount)
+        raw_parts = parsed.get("participants") or []
+        participants = []
+        for p in raw_parts:
+            if isinstance(p, dict) and str(p.get("name", "")).strip():
+                w = float(p.get("weight", 1))
+                raw_email = str(p.get("email", "")).strip().lower()
+                participants.append({
+                    "name": str(p["name"]).strip(),
+                    "email": raw_email if _valid_email(raw_email) else "",
+                    "weight": w if w > 0 else 1,
+                })
+        if not participants:
+            return None
+        return {
+            "title": title[:80],
+            "amount": amount,
+            "currency": currency,
+            "participants": participants,
+            "source": source,
+        }
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+@app.post("/api/agents/parse-split")
+def agent_parse_split():
+    user, err = _require_auth()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    prompt = str(data.get("prompt", "")).strip()
+    if not prompt:
+        return jsonify({"error": "prompt is required"}), 400
+
+    system_instruction = (
+        "Extract a structured group payment split from the user prompt. "
+        "Return ONLY valid JSON with keys: title (string), amount (string number), "
+        "currency (lowercase 3-letter code from usd, eur, gbp, sgd, cad, aud), "
+        "and participants (array of {name: string, email: optional string, weight: positive number})."
+    )
+
+    if OPENAI_API_KEY:
+        try:
+            resp = requests.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type": "application/json"},
+                json={
+                    "model": "gpt-4o-mini",
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": system_instruction},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.1,
+                },
+                timeout=10,
+            )
+            if resp.ok:
+                content = resp.json()["choices"][0]["message"]["content"]
+                normalized = _normalize_parsed_split(json.loads(content), "openai")
+                if normalized:
+                    return jsonify(normalized), 200
+        except (requests.RequestException, KeyError, ValueError, TypeError):
+            pass
+
+    if GEMINI_API_KEY:
+        try:
+            resp = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}",
+                json={
+                    "contents": [{"parts": [{"text": f"{system_instruction}\n\nPrompt: {prompt}"}]}],
+                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+                },
+                timeout=10,
+            )
+            if resp.ok:
+                raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                normalized = _normalize_parsed_split(json.loads(raw_text), "gemini")
+                if normalized:
+                    return jsonify(normalized), 200
+        except (requests.RequestException, KeyError, ValueError, TypeError):
+            pass
+
+    return jsonify(_deterministic_parse_split(prompt)), 200
+
+
+@app.post("/api/agents/plan-settlement")
+def agent_plan_settlement():
+    """Agent 2 — Settlement Guard: evaluates draft or active booking state."""
+    user, err = _require_auth()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    booking_id = str(data.get("bookingid", "")).strip()
+
+    if booking_id:
+        with _store_lock:
+            booking = BOOKINGS.get(booking_id)
+            if not booking or booking.get("deleted", False):
+                return jsonify({"error": "Booking not found"}), 404
+            if not _booking_accessible(booking, user["id"]):
+                return jsonify({"error": "Forbidden: booking belongs to another user"}), 403
+            serialized = _serialize_booking(booking)
+
+        reissue_candidates = [
+            {"shareid": s["shareid"], "name": s["name"], "status": s["status"]}
+            for s in serialized["shares"]
+            if s["status"] in {"failed", "expired"}
+        ]
+        delete_eligible = serialized["paidcount"] == 0
+        recommendations: list[str] = []
+        if serialized["locked"]:
+            recommendations.append("Booking is locked and fully settled. No further action needed.")
+        else:
+            for cand in reissue_candidates:
+                recommendations.append(
+                    f"Re-issue {cand['status']} share for {cand['name']} via POST /api/shares/{cand['shareid']}/reissue."
+                )
+            pending_count = sum(1 for s in serialized["shares"] if s["status"] == "pending")
+            if pending_count > 0:
+                recommendations.append(
+                    f"{pending_count} pending share(s) remaining; use Settlement Concierge to send reminders."
+                )
+            if delete_eligible:
+                recommendations.append("Zero shares paid — split is eligible for safe deletion.")
+            else:
+                recommendations.append("At least one share is paid — deletion is locked to protect settlement.")
+
+        return jsonify(
+            {
+                "bookingid": booking_id,
+                "recommended_mode": serialized["mode"],
+                "delete_eligible": delete_eligible,
+                "reissue_candidates": reissue_candidates,
+                "recommendations": recommendations,
+                "source": "deterministic",
+            }
+        ), 200
+
+    # Evaluate draft configurator state
+    members = data.get("members") or []
+    member_count = len(members) if isinstance(members, list) else 0
+    currency = str(data.get("currency", "usd")).strip().lower()
+    mode = str(data.get("mode", "checkout")).strip().lower()
+    recommended_mode = "link" if member_count >= 4 else "checkout"
+    mode_reason = (
+        "Payment Links work well for 4+ participants forwarding links in group chat."
+        if recommended_mode == "link"
+        else "Checkout Sessions provide a focused one-time hosted payment flow per participant."
+    )
+    recommendations = [
+        f"Recommended surface: {'Payment Link' if recommended_mode == 'link' else 'Checkout Session'} ({mode_reason})",
+        f"Currency {currency.upper()} will be passed directly to Stripe Sandbox with no INR conversion.",
+        "Booking remains OPEN until all shares clear via signed Stripe webhooks; deletable while paidcount == 0.",
+    ]
+    if mode in {"checkout", "link"} and mode != recommended_mode:
+        recommendations.append(f"Currently selected '{mode}' is also supported.")
+
+    return jsonify(
+        {
+            "bookingid": None,
+            "recommended_mode": recommended_mode,
+            "delete_eligible": True,
+            "reissue_candidates": [],
+            "recommendations": recommendations,
+            "source": "deterministic",
+        }
+    ), 200
+
+
+@app.post("/api/agents/nudge/<bookingid>")
+def agent_nudge_booking(bookingid: str):
+    user, err = _require_auth()
+    if err:
+        return err
+    with _store_lock:
+        booking = BOOKINGS.get(bookingid)
+        if not booking or booking.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        if not _booking_accessible(booking, user["id"]):
+            return jsonify({"error": "Forbidden: booking belongs to another user"}), 403
+        serialized = _serialize_booking(booking)
+
+    if serialized["locked"]:
+        return jsonify(
+            {
+                "bookingid": bookingid,
+                "status": "settled",
+                "summary": f"All {serialized['totalshares']} shares for '{serialized['title']}' are paid and locked.",
+                "recommendations": [],
+                "nudges": [],
+            }
+        ), 200
+
+    recommendations: list[str] = []
+    nudges: list[dict] = []
+    pending_count = 0
+
+    for share in serialized["shares"]:
+        if share["status"] == "paid":
+            continue
+        if share["status"] in {"failed", "expired"}:
+            recommendations.append(f"Re-issue {share['status']} link for {share['name']}")
+            message = (
+                f"Hi {share['name']}, your previous payment link for '{serialized['title']}' "
+                f"({share['amountformatted']}) {share['status']}. Please complete your share using "
+                f"the updated Stripe link: {share['paymenturl']}"
+            )
+        else:
+            pending_count += 1
+            message = (
+                f"Hi {share['name']}, friendly reminder to complete your {share['amountformatted']} "
+                f"share for '{serialized['title']}' so we can lock the group booking: {share['paymenturl']}"
+            )
+        nudges.append(
+            {
+                "shareid": share["shareid"],
+                "name": share["name"],
+                "email": share.get("email", ""),
+                "has_email": bool(str(share.get("email", "")).strip()),
+                "status": share["status"],
+                "amountformatted": share["amountformatted"],
+                "paymenturl": share["paymenturl"],
+                "message": message,
+            }
+        )
+
+    if pending_count > 0:
+        recommendations.append(f"Send reminders to {pending_count} pending participant(s) to lock the booking.")
+
+    return jsonify(
+        {
+            "bookingid": bookingid,
+            "status": serialized["status"],
+            "summary": f"{len(nudges)} unpaid share(s) remaining for '{serialized['title']}'.",
+            "recommendations": recommendations,
+            "nudges": nudges,
+        }
+    ), 200
 
 
 @app.post("/webhooks/stripe")
@@ -637,20 +1923,23 @@ def stripe_webhook():
     event_id = event_dict.get("id")
     if not isinstance(event_id, str) or not event_id:
         return jsonify({"error": "Invalid event"}), 400
-    event_type = event_dict.get("type")
+    event_type = event_dict.get("type") or ""
     data_object = (event_dict.get("data") or {}).get("object") or {}
     metadata = data_object.get("metadata") or {}
-    booking_id = metadata.get("bookingid")
-    share_id = metadata.get("shareid")
+    parsed_bid, parsed_sid, parsed_attempt = _parse_client_reference_id(
+        data_object.get("client_reference_id")
+    )
+    booking_id = metadata.get("booking_id") or metadata.get("bookingid") or parsed_bid
+    share_id = metadata.get("share_id") or metadata.get("shareid") or parsed_sid
+    attempt_ref = metadata.get("attempt_ref")
 
-    new_status: str | None = None
-    if event_type == "checkout.session.completed":
-        if data_object.get("payment_status") == "paid":
-            new_status = "paid"
-    elif event_type in {"checkout.session.async_payment_succeeded", "payment_intent.succeeded"}:
-        new_status = "paid"
-    elif event_type in {"payment_intent.payment_failed", "checkout.session.async_payment_failed"}:
-        new_status = "failed"
+    pi_id: str | None = None
+    if event_type.startswith("payment_intent."):
+        raw_pi = data_object.get("id")
+        pi_id = raw_pi if isinstance(raw_pi, str) else None
+    else:
+        raw_pi = data_object.get("payment_intent")
+        pi_id = raw_pi.get("id") if isinstance(raw_pi, dict) else (raw_pi if isinstance(raw_pi, str) else None)
 
     event_attempt: int | None = None
     if metadata.get("attempt") is not None:
@@ -658,31 +1947,78 @@ def stripe_webhook():
             event_attempt = int(metadata["attempt"])
         except (ValueError, TypeError):
             event_attempt = None
+    if event_attempt is None and isinstance(attempt_ref, str):
+        ref_match = re.search(r":attempt:(\d+)$", attempt_ref)
+        if ref_match:
+            event_attempt = int(ref_match.group(1))
+    if event_attempt is None:
+        event_attempt = parsed_attempt
+
+    new_status: str | None = None
+    if event_type == "checkout.session.completed":
+        if data_object.get("payment_status") == "paid":
+            new_status = "paid"
+    elif event_type in {"checkout.session.async_payment_succeeded", "payment_intent.succeeded"}:
+        new_status = "paid"
+    elif event_type == "payment_intent.amount_capturable_updated":
+        new_status = "authorized"
+    elif event_type in {"payment_intent.payment_failed", "checkout.session.async_payment_failed"}:
+        new_status = "failed"
+    elif event_type == "checkout.session.expired":
+        new_status = "expired"
+    elif event_type == "charge.refunded":
+        new_status = "refunded"
+    elif event_type == "payment_intent.canceled":
+        new_status = "canceled"
 
     with _store_lock:
         if event_id in PROCESSED_EVENT_IDS:
             return jsonify({"received": True, "duplicate": True}), 200
-        if new_status and booking_id and share_id:
+        if booking_id and share_id:
             booking = BOOKINGS.get(booking_id)
-            if booking:
-                for share in booking["shares"]:
-                    if share["shareid"] == share_id:
-                        current_attempt = share.get("attempts", 1)
-                        current_refid = _attempt_refid(share_id, current_attempt)
-                        event_refid = _attempt_refid(share_id, event_attempt) if event_attempt is not None else None
-                        if event_attempt is None or event_refid != current_refid:
+            if booking and share_id not in booking.get("superseded_share_ids", []):
+                effective_status = new_status
+                if (
+                    effective_status is None
+                    and event_type == "checkout.session.completed"
+                    and booking.get("capture_method") == "manual"
+                    and pi_id
+                ):
+                    effective_status = "authorized"
+
+                if effective_status:
+                    for share in booking["shares"]:
+                        if share["shareid"] == share_id:
+                            current_attempt = share.get("attempts", 1)
+                            current_refid = _attempt_refid(share_id, current_attempt)
+                            event_refid = (
+                                attempt_ref
+                                if isinstance(attempt_ref, str) and attempt_ref
+                                else (_attempt_refid(share_id, event_attempt) if event_attempt is not None else None)
+                            )
+                            if event_refid != current_refid:
+                                break
+                            if pi_id:
+                                share["payment_intent_id"] = pi_id
+                            if effective_status == "refunded":
+                                share["status"] = "refunded"
+                            elif effective_status == "paid":
+                                share["status"] = "paid"
+                                booking["deleted"] = False
+                            elif share["status"] != "paid":
+                                share["status"] = effective_status
+
+                            records = share.setdefault("attempt_records", [])
+                            record = next((item for item in records if item.get("refid") == event_refid), None)
+                            if record:
+                                record["status"] = share["status"]
+                            _append_activity(
+                                booking,
+                                f"Stripe confirmed {share['status']} for {share['name']} ({share_id}).",
+                                share["status"],
+                                event_id=event_id,
+                            )
                             break
-                        # A paid state is terminal; delayed failure events cannot undo it.
-                        if share["status"] != "paid" or new_status == "paid":
-                            share["status"] = new_status
-                        records = share.setdefault("attempt_records", [])
-                        record = next((item for item in records if item.get("refid") == event_refid), None)
-                        if record:
-                            record["status"] = new_status
-                        if new_status == "paid":
-                            booking["deleted"] = False
-                        _append_activity(booking, f"Stripe confirmed {new_status} for share {share_id}.", new_status, event_id)
-                        break
         PROCESSED_EVENT_IDS.add(event_id)
         _save_state()
 

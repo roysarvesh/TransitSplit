@@ -1,139 +1,67 @@
-# TransitSplit
+# TransitSplit — Cross-Border Group Settlement Engine
 
-TransitSplit is a Flask and Stripe prototype for cross-border group bookings. An organizer creates one booking total, assigns it across participants, and gives each participant an individual Stripe payment surface. The booking becomes locked only after every share has been confirmed paid by a signed Stripe webhook.
+TransitSplit is a cross-border group bill-splitting and settlement platform built with **Flask**, **SQLite**, and **Stripe Sandbox**. It eliminates single-payer float and manual reconciliation by generating exact minor-unit per-participant payment links, tracking webhook-verified settlements, and locking bookings automatically once 100% of shares are paid.
 
-## Problem
+## Core Architecture & Workflow
 
-Overseas group bookings often require one organizer to pay the full amount upfront, then chase participants for reimbursement. TransitSplit separates the booking total into exact participant shares and gives the organizer a live view of pending, paid, failed, expired, and re-issued payments.
-
-## What the prototype implements
-
-- Exact integer minor-unit splitting, including weighted shares and zero-decimal currencies such as JPY.
-- Stripe Checkout Sessions for one-time hosted participant payments.
-- Stripe Payment Links backed by Stripe Prices for shareable participant links.
-- Optional Stripe Customer creation when a participant email is supplied.
-- `bookingid`, `shareid`, and `attempt` metadata on Stripe objects.
-- Open-until-settled lifecycle: a split stays open until every share is paid.
-- Signed webhook verification against the raw request body.
-- `event.id` deduplication.
-- Stale webhook protection when a share has been re-issued.
-- File-backed local state in `data/state.json`.
-- Live browser polling, safe unpaid-only deletion, reissue actions, and a settlement activity log.
-
-## Architecture
-
-```text
-Browser UI
-  │
-  ├── POST /api/splits ───────────────┐
-  │                                   ▼
-  │                         Validate and split in minor units
-  │                                   │
-  │                                   ▼
-  │                         Create Checkout or Payment Link
-  │                                   │
-  │                                   ▼
-  ├── GET /api/bookings/<id> ◄── persisted booking state
-  │
-  └── POST /api/shares/<id>/reissue
-
-Stripe ── signed POST /webhooks/stripe ──► verify, deduplicate, update share
-                                                │
-                                                ▼
-                                      all shares paid → locked
+```
+Architect (AI / Manual / Splitwise) → Share Links (Stripe Checkout / Payment Links) → Webhook Settlement → Booking Lock
 ```
 
-## Local setup
+1. **Configure (`01 · Split Configurator`):** Enter a trip or group expense in overseas currencies (`USD`, `EUR`, `GBP`, `SGD`, `CAD`, `AUD` — never `INR`), add participants with mandatory email and international phone (`country_code` + `phone_number`), and preview exact integer-cent shares (weighted or equal).
+2. **Share Links (`02 · Participant Shares & Links`):** TransitSplit creates a Stripe `Customer` per participant and issues an isolated **Stripe Checkout Session** or **Stripe Payment Link** (`Price` + `PaymentLink`) with `booking_id`, `share_id`, and `attempt_ref` metadata + `client_reference_id`.
+3. **Webhook Settlement & Notifications (`03 · Live Settlement`):** Signed Stripe webhooks (`checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, `payment_intent.succeeded`, `payment_intent.payment_failed`, `charge.refunded`) update share statuses with `event.id` deduplication and stale-attempt (`refid`) filtering, triggering live customer notifications.
+4. **Booking Lock & Guardrails:**
+   - Bookings remain `OPEN — AWAITING SHARES` until every share is `paid`, then transition to `LOCKED — SETTLED`.
+   - Standard users can **Edit** or **Delete** a split only when `paidcount == 0` (backend enforces `409 Conflict` once any share is paid; superseded Stripe Payment Links are deactivated with `active=False`).
+
+## Connected AI Agents
+
+- **Split Architect (`POST /api/agents/parse-split`):** Parses natural-language prompts into structured titles, overseas currencies, and participant rows (with deterministic regex fallback when LLM keys are absent).
+- **Settlement Guard (`POST /api/agents/plan-settlement`):** Evaluates active shares, recommends payment surfaces, flags failed-share re-issue candidates, and checks `paidcount == 0` edit/delete eligibility.
+- **Settlement Concierge (`POST /api/agents/nudge/<booking_id>`):** Generates tailored, copy-ready reminder messages and powers one-click **Email + Phone** reminders (`POST /api/shares/<share_id>/remind` and `POST /api/bookings/<booking_id>/remind-all`).
+
+## Splitwise Integration & Auto-Sync
+
+- Pluggable `ExternalLedgerProvider` + `SplitwiseAdapter` supports Splitwise OAuth 2.0 (`GET /api/v3.0/get_current_user`, `get_groups`, `get_expenses`) as well as a **Demo Login & Sync** fallback when OAuth credentials are unset.
+- Idempotent syncing via `external_sync_items` (`UNIQUE(user_id, provider, external_id)` + `external_hash`) prevents duplicate imports.
+
+## Customer vs. Admin Capabilities
+
+- **Customer Workspace:** Strict auth gate (email/password + optional Google Sign-In + Splitwise Demo Login), multi-split switcher, live payment notifications, inline contact editing, and hidden raw system logs (`showLogs = false` by default).
+- **Admin Dashboard:** Protected by `admin_required` (`401`/`403`), providing user inspection, cross-user activity/webhook logs, Splitwise connection inspection (`GET /api/admin/splitwise-connections`), and audited admin split deletion (`DELETE /api/admin/bookings/<booking_id>`).
+
+## Local Setup
 
 ```bash
 cd transitsplit
 python3 -m venv venv
 source venv/bin/activate
-pip install flask stripe python-dotenv
-```
-
-Create a local environment file:
-
-```bash
+pip install -r requirements.txt
 cp .env.example .env
-```
-
-Use placeholders while preparing the file, then supply your own Stripe test-mode values locally:
-
-```env
-STRIPE_SECRET_KEY=<your_test_mode_secret>
-STRIPE_WEBHOOK_SECRET=<your_local_webhook_signing_secret>
-APP_BASE_URL=http://localhost:5000
-```
-
-Do not commit `.env` or real credentials.
-
-## Run the app and Stripe CLI
-
-Terminal 1:
-
-```bash
-source venv/bin/activate
+# Fill in your Stripe Sandbox keys in .env
 python app.py
 ```
 
-Open <http://localhost:5000>.
-
-Terminal 2:
+Forward Stripe Sandbox webhooks locally:
 
 ```bash
-stripe listen --forward-to localhost:5000/webhooks/stripe
+stripe listen \
+  --events checkout.session.completed,checkout.session.async_payment_succeeded,checkout.session.async_payment_failed,payment_intent.succeeded,payment_intent.payment_failed,charge.refunded \
+  --forward-to localhost:5000/webhooks/stripe
 ```
 
-Copy the signing secret printed by Stripe CLI into `STRIPE_WEBHOOK_SECRET` and restart the Flask process.
+## Render Deployment & Environment Variables
 
-## Demo cards
+`Procfile` (`web: gunicorn app:app`) and `requirements.txt` are included for Render. Configure these environment variables in your host (never commit real secrets):
 
-The UI exposes these Stripe test cards:
-
-| Scenario | Card |
-| --- | --- |
-| Successful payment | `4242 4242 4242 4242` |
-| Declined payment | `4000 0000 0000 0002` |
-| 3DS authentication flow | `4000 0000 0000 3220` |
-
-Use any future expiry date and valid CVC/ZIP values when requested.
-
-## API routes
-
-| Method | Route | Purpose |
-| --- | --- | --- |
-| `GET` | `/` | Render the operator UI. |
-| `GET` | `/api/health` | Return non-sensitive readiness flags and counts. |
-| `POST` | `/api/splits` | Validate the brief and create per-participant Stripe objects. |
-| `GET` | `/api/bookings` | List saved split sessions for the switcher. |
-| `GET` | `/api/bookings/<bookingid>` | Return booking, share, and lock state. |
-| `DELETE` | `/api/bookings/<bookingid>` | Delete only when no share has been paid; otherwise return `409`. |
-| `POST` | `/api/shares/<shareid>/reissue` | Re-issue an unpaid share. |
-| `POST` | `/api/bookings/<bookingid>/shares/<shareid>/reissue` | Booking-scoped reissue route. |
-| `POST` | `/webhooks/stripe` | Verify Stripe events and update share statuses. |
-
-## Webhook and settlement integrity
-
-The webhook handler reads `request.get_data()` before calling Stripe signature verification. It rejects missing or invalid signatures, tracks processed `event.id` values, and ignores duplicate deliveries. Stripe metadata identifies the booking, share, and payment attempt. If a share is re-issued, an event from an older attempt cannot overwrite the newer attempt.
-
-The booking lock is derived only when at least one share exists and every share has status `paid`. A browser redirect alone does not lock the booking.
-
-## Security and public-repository hygiene
-
-- Keep Stripe credentials in `.env` only.
-- Never place server secrets in templates, JavaScript, CSS, API responses, screenshots, or logs.
-- Keep `data/` local; it contains runtime state and is ignored by Git.
-- Review `git status`, `git diff`, terminal output, browser URLs, and screenshots before publishing.
-
-## Tests
-
-```bash
-./venv/bin/python -m unittest discover -s tests -v
-```
-
-The test suite covers exact and weighted splitting, minimum-share validation, customer and Checkout creation, webhook signature rejection, reissue, stale-attempt protection, duplicate events, final locking, state reload, and frontend secret-prefix hygiene.
-
-## Current prototype boundaries
-
-The repository does not implement user authentication, a production database, booking inventory reservation, automated email delivery, refunds, disputes, tax calculation, fee calculation, or currency conversion. Stripe fees and FX costs are therefore not calculated by TransitSplit.
+| Variable | Purpose |
+| :--- | :--- |
+| `STRIPE_SECRET_KEY` | Stripe Sandbox secret key (`sk_test_...` or `rk_test_...`) |
+| `STRIPE_WEBHOOK_SECRET` | Stripe webhook signing secret (`whsec_...`) |
+| `FLASK_SECRET_KEY` | Session signing secret |
+| `APP_BASE_URL` | Public base URL (e.g. `https://your-app.onrender.com`) |
+| `GOOGLE_CLIENT_ID` | Optional Google OAuth client ID |
+| `OPENAI_API_KEY` / `GEMINI_API_KEY` | Optional LLM keys (deterministic fallbacks built in) |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Optional SMTP credentials for live email reminders |
+| `SPLITWISE_CLIENT_ID`, `SPLITWISE_CLIENT_SECRET`, `SPLITWISE_REDIRECT_URI` | Optional Splitwise OAuth 2.0 credentials |

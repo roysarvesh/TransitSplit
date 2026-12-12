@@ -40,6 +40,7 @@ class TransitSplitTests(unittest.TestCase):
         ts_app._init_db()
         ts_app.BOOKINGS.clear()
         ts_app.PROCESSED_EVENT_IDS.clear()
+        ts_app.ADMIN_AUDIT_LOGS.clear()
         self.client = ts_app.app.test_client()
 
     def tearDown(self):
@@ -915,6 +916,57 @@ class TransitSplitTests(unittest.TestCase):
         self.assertEqual(audit_logs[0]["booking_id"], bid)
         self.assertEqual(audit_logs[0]["admin_email"], "admin@example.com")
         self.assertEqual(audit_logs[0]["prior_paidcount"], 1)
+
+    def test_splitwise_status_groups_expenses_and_import(self):
+        # Unauthenticated -> 401
+        self.assertEqual(self.client.get("/api/splitwise/status").status_code, 401)
+        self._register_and_login()
+
+        st = self.client.get("/api/splitwise/status").get_json()
+        self.assertFalse(st["connected"])
+        self.assertTrue(st["mock_available"])
+
+        groups = self.client.get("/api/splitwise/groups").get_json()["groups"]
+        expenses = self.client.get("/api/splitwise/expenses").get_json()["expenses"]
+        self.assertGreaterEqual(len(groups), 1)
+        self.assertGreaterEqual(len(expenses), 1)
+
+        # Import INR expense -> safely normalized to USD with currency_note
+        imp = self.client.post("/api/splitwise/import", json={"kind": "expense", "id": "sw_exp_inr"})
+        self.assertEqual(imp.status_code, 200)
+        imp_data = imp.get_json()
+        self.assertEqual(imp_data["currency"], "usd")
+        self.assertIsNotNone(imp_data["currency_note"])
+        self.assertEqual(len(imp_data["participants"]), 2)
+
+    def test_splitwise_demo_login_idempotent_sync_and_admin_visibility(self):
+        # Unauthenticated admin connections -> 401
+        self.assertEqual(self.client.get("/api/admin/splitwise-connections").status_code, 401)
+
+        # Demo login creates/links user and runs initial sync
+        r_login = self.client.post("/api/splitwise/demo-login")
+        self.assertEqual(r_login.status_code, 200)
+        login_data = r_login.get_json()
+        self.assertIn("user", login_data)
+        self.assertGreater(login_data["sync"]["synced_new"], 0)
+
+        # Second sync is idempotent (synced_new == 0)
+        r_sync2 = self.client.post("/api/splitwise/sync")
+        self.assertEqual(r_sync2.status_code, 200)
+        self.assertEqual(r_sync2.get_json()["synced_new"], 0)
+
+        # Non-admin -> 403 on admin splitwise connections
+        self.assertEqual(self.client.get("/api/admin/splitwise-connections").status_code, 403)
+
+        # Admin -> 200 and no access_token exposed
+        self.client.post("/api/auth/logout")
+        self.client.post("/api/auth/login", json={"email": "admin@example.com", "password": "12345"})
+        r_admin = self.client.get("/api/admin/splitwise-connections")
+        self.assertEqual(r_admin.status_code, 200)
+        conns = r_admin.get_json()["connections"]
+        self.assertGreaterEqual(len(conns), 1)
+        for c in conns:
+            self.assertNotIn("access_token", c)
 
 
 if __name__ == "__main__":

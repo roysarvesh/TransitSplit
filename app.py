@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -13,7 +14,7 @@ from urllib.parse import quote
 import requests
 import stripe
 from dotenv import load_dotenv
-from flask import Flask, jsonify, render_template, request, session
+from flask import Flask, jsonify, redirect, render_template, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
@@ -38,6 +39,11 @@ SMTP_FROM = (os.getenv("SMTP_FROM", "") or SMTP_USER).strip()
 TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
 TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER", "").strip()
+SPLITWISE_CLIENT_ID = os.getenv("SPLITWISE_CLIENT_ID", "").strip()
+SPLITWISE_CLIENT_SECRET = os.getenv("SPLITWISE_CLIENT_SECRET", "").strip()
+SPLITWISE_REDIRECT_URI = os.getenv(
+    "SPLITWISE_REDIRECT_URI", f"{APP_BASE_URL}/api/splitwise/auth/callback"
+).strip()
 
 ZERO_DECIMAL_CURRENCIES = {
     "bif", "clp", "djf", "gnf", "jpy", "kmf", "krw",
@@ -117,6 +123,51 @@ def _init_db() -> None:
                 currency TEXT DEFAULT 'usd',
                 is_read INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
+            )
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS splitwise_connections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL UNIQUE,
+                splitwise_user_id TEXT DEFAULT '',
+                splitwise_name TEXT DEFAULT '',
+                splitwise_email TEXT DEFAULT '',
+                access_token TEXT DEFAULT '',
+                oauth_state TEXT DEFAULT '',
+                auto_sync_enabled INTEGER NOT NULL DEFAULT 1,
+                last_synced_at TEXT DEFAULT '',
+                sync_cursor TEXT DEFAULT '',
+                connected_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        sw_cols = {row["name"] for row in conn.execute("PRAGMA table_info(splitwise_connections)").fetchall()}
+        if "auto_sync_enabled" not in sw_cols:
+            conn.execute("ALTER TABLE splitwise_connections ADD COLUMN auto_sync_enabled INTEGER NOT NULL DEFAULT 1")
+        if "last_synced_at" not in sw_cols:
+            conn.execute("ALTER TABLE splitwise_connections ADD COLUMN last_synced_at TEXT DEFAULT ''")
+        if "sync_cursor" not in sw_cols:
+            conn.execute("ALTER TABLE splitwise_connections ADD COLUMN sync_cursor TEXT DEFAULT ''")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS external_sync_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                provider TEXT NOT NULL,
+                external_id TEXT NOT NULL,
+                external_hash TEXT NOT NULL,
+                booking_id TEXT DEFAULT '',
+                title TEXT DEFAULT '',
+                currency TEXT DEFAULT 'usd',
+                total_amount TEXT DEFAULT '0.00',
+                payload_json TEXT DEFAULT '{}',
+                synced_at TEXT NOT NULL,
+                UNIQUE(user_id, provider, external_id)
             )
             """
         )
@@ -882,6 +933,9 @@ def admin_overview():
         return err
     with _get_db_conn() as conn:
         total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        sw_connections = conn.execute(
+            "SELECT COUNT(*) FROM splitwise_connections WHERE access_token != ''"
+        ).fetchone()[0]
     with _store_lock:
         active_bookings = [b for b in BOOKINGS.values() if not b.get("deleted", False)]
         total_splits = len(active_bookings)
@@ -895,6 +949,7 @@ def admin_overview():
             "paid_shares": paid_shares,
             "pending_shares": pending_shares,
             "total_logs": total_logs,
+            "splitwise_connections": sw_connections,
         }
     ), 200
 
@@ -1120,7 +1175,548 @@ def admin_get_user(user_id: int):
                     )
     splits.sort(key=lambda x: x["createdat"], reverse=True)
     logs.sort(key=lambda x: x["timestamp"], reverse=True)
-    return jsonify({"user": user_info, "splits": splits, "logs": logs[:100]}), 200
+    sw_conn = _get_splitwise_connection(user_id)
+    with _get_db_conn() as conn:
+        synced_count = conn.execute(
+            "SELECT COUNT(*) FROM external_sync_items WHERE user_id = ? AND provider = 'splitwise'",
+            (user_id,),
+        ).fetchone()[0]
+    sw_summary = (
+        {
+            "connected": bool(sw_conn["access_token"]),
+            "splitwise_user_id": sw_conn["splitwise_user_id"],
+            "splitwise_name": sw_conn["splitwise_name"],
+            "splitwise_email": sw_conn["splitwise_email"],
+            "auto_sync_enabled": bool(sw_conn["auto_sync_enabled"]),
+            "connected_at": sw_conn["connected_at"],
+            "last_synced_at": sw_conn["last_synced_at"],
+            "synced_items_count": synced_count,
+        }
+        if sw_conn
+        else None
+    )
+    return jsonify({"user": user_info, "splits": splits, "logs": logs[:100], "splitwise_connection": sw_summary}), 200
+
+
+@app.get("/api/admin/splitwise-connections")
+def admin_splitwise_connections():
+    _, err = _require_admin()
+    if err:
+        return err
+    with _get_db_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT sc.user_id, u.email AS user_email, u.name AS user_name,
+                   sc.splitwise_user_id, sc.splitwise_name, sc.splitwise_email,
+                   sc.auto_sync_enabled, sc.connected_at, sc.last_synced_at,
+                   (SELECT COUNT(*) FROM external_sync_items esi WHERE esi.user_id = sc.user_id AND esi.provider = 'splitwise') AS synced_items_count
+            FROM splitwise_connections sc
+            JOIN users u ON u.id = sc.user_id
+            ORDER BY sc.updated_at DESC
+            """
+        ).fetchall()
+    connections = [
+        {
+            "user_id": r["user_id"],
+            "user_email": r["user_email"],
+            "user_name": r["user_name"],
+            "splitwise_user_id": r["splitwise_user_id"],
+            "splitwise_name": r["splitwise_name"],
+            "splitwise_email": r["splitwise_email"],
+            "auto_sync_enabled": bool(r["auto_sync_enabled"]),
+            "connected_at": r["connected_at"],
+            "last_synced_at": r["last_synced_at"],
+            "synced_items_count": r["synced_items_count"],
+        }
+        for r in rows
+    ]
+    return jsonify({"connections": connections}), 200
+
+
+class ExternalLedgerProvider:
+    """Pluggable interface for external group-expense ledgers (e.g., Splitwise)."""
+    provider_name = "external"
+
+    def get_current_user(self) -> dict | None:
+        raise NotImplementedError
+
+    def list_groups(self) -> list[dict]:
+        raise NotImplementedError
+
+    def list_expenses(self) -> list[dict]:
+        raise NotImplementedError
+
+
+class SplitwiseAdapter(ExternalLedgerProvider):
+    """Splitwise v3.0 API adapter with deterministic sandbox_demo fallback."""
+    provider_name = "splitwise"
+
+    def __init__(self, access_token: str = ""):
+        self.access_token = access_token.strip()
+
+    def get_current_user(self) -> dict | None:
+        if self.access_token and self.access_token != "demo_token":
+            data = _splitwise_api_get(self.access_token, "get_current_user")
+            if data and isinstance(data.get("user"), dict):
+                return data["user"]
+        return {"id": "sw_demo_user", "first_name": "Splitwise", "last_name": "Demo", "email": "splitwise.demo@example.com"}
+
+    def list_groups(self) -> list[dict]:
+        if self.access_token and self.access_token != "demo_token":
+            data = _splitwise_api_get(self.access_token, "get_groups")
+            if data and isinstance(data.get("groups"), list):
+                return data["groups"]
+        return _splitwise_demo_groups()
+
+    def list_expenses(self) -> list[dict]:
+        if self.access_token and self.access_token != "demo_token":
+            data = _splitwise_api_get(self.access_token, "get_expenses", params={"limit": 20})
+            if data and isinstance(data.get("expenses"), list):
+                return data["expenses"]
+        return _splitwise_demo_expenses()
+
+
+def _sync_splitwise_for_user(user_id: int) -> dict:
+    """Idempotently sync Splitwise groups & expenses into external_sync_items."""
+    conn_row = _get_splitwise_connection(user_id)
+    token = conn_row["access_token"] if conn_row else "demo_token"
+    adapter = SplitwiseAdapter(token)
+    groups = adapter.list_groups()
+    expenses = adapter.list_expenses()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    synced_new = 0
+    skipped_unchanged = 0
+
+    with _get_db_conn() as conn:
+        for kind, items in (("group", groups), ("expense", expenses)):
+            for item in items:
+                ext_id = f"{kind}:{item.get('id')}"
+                title = str(item.get("name") if kind == "group" else item.get("description") or "Splitwise Item").strip()[:120]
+                cur, _ = _normalize_splitwise_currency(item.get("currency_code", "usd"))
+                amt = str(item.get("total_amount") if kind == "group" else item.get("cost") or "0.00")
+                payload_str = json.dumps(item, sort_keys=True)
+                ext_hash = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
+
+                existing = conn.execute(
+                    "SELECT external_hash FROM external_sync_items WHERE user_id = ? AND provider = 'splitwise' AND external_id = ?",
+                    (user_id, ext_id),
+                ).fetchone()
+                if existing and existing["external_hash"] == ext_hash:
+                    skipped_unchanged += 1
+                    continue
+
+                conn.execute(
+                    """
+                    INSERT INTO external_sync_items (user_id, provider, external_id, external_hash, title, currency, total_amount, payload_json, synced_at)
+                    VALUES (?, 'splitwise', ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id, provider, external_id) DO UPDATE SET
+                        external_hash = excluded.external_hash,
+                        title = excluded.title,
+                        currency = excluded.currency,
+                        total_amount = excluded.total_amount,
+                        payload_json = excluded.payload_json,
+                        synced_at = excluded.synced_at
+                    """,
+                    (user_id, ext_id, ext_hash, title, cur, amt, payload_str, now_iso),
+                )
+                synced_new += 1
+
+        conn.execute(
+            "UPDATE splitwise_connections SET last_synced_at = ?, sync_cursor = ?, updated_at = ? WHERE user_id = ?",
+            (now_iso, now_iso, now_iso, user_id),
+        )
+        conn.commit()
+
+    with _store_lock:
+        ADMIN_AUDIT_LOGS.append(
+            {
+                "status": "splitwise_sync",
+                "admin_id": None,
+                "admin_email": "",
+                "booking_id": "",
+                "title": "Splitwise Auto-Sync",
+                "totalamount": "",
+                "currency": "",
+                "prior_paidcount": 0,
+                "paid_override": False,
+                "owner_user_id": user_id,
+                "timestamp": now_iso,
+                "message": f"Splitwise sync for user_id={user_id}: {synced_new} updated, {skipped_unchanged} unchanged.",
+            }
+        )
+        _save_state()
+
+    return {"synced_new": synced_new, "skipped_unchanged": skipped_unchanged, "last_synced_at": now_iso}
+
+
+def _is_splitwise_oauth_configured() -> bool:
+    return bool(SPLITWISE_CLIENT_ID and SPLITWISE_CLIENT_SECRET and SPLITWISE_REDIRECT_URI)
+
+
+def _get_splitwise_connection(user_id: int) -> sqlite3.Row | None:
+    with _get_db_conn() as conn:
+        return conn.execute(
+            "SELECT * FROM splitwise_connections WHERE user_id = ?", (user_id,)
+        ).fetchone()
+
+
+def _splitwise_api_get(access_token: str, endpoint: str, params: dict | None = None) -> dict | None:
+    if not access_token:
+        return None
+    try:
+        resp = requests.get(
+            f"https://secure.splitwise.com/api/v3.0/{endpoint}",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params=params or {},
+            timeout=10,
+        )
+        return resp.json() if resp.ok else None
+    except (requests.RequestException, ValueError):
+        return None
+
+
+def _splitwise_demo_groups() -> list[dict]:
+    return [
+        {
+            "id": "sw_grp_tokyo",
+            "name": "Tokyo Autumn Retreat",
+            "currency_code": "USD",
+            "members": [
+                {"id": "1", "first_name": "Alice", "last_name": "Rivera", "email": "alice@example.com", "weight": 1},
+                {"id": "2", "first_name": "Bob", "last_name": "Chen", "email": "bob@example.com", "weight": 1},
+                {"id": "3", "first_name": "Charlie", "last_name": "Patel", "email": "", "weight": 1},
+            ],
+            "total_amount": "180.00",
+        },
+        {
+            "id": "sw_grp_mumbai",
+            "name": "Goa Villa Group (INR Converted)",
+            "currency_code": "INR",
+            "members": [
+                {"id": "1", "first_name": "Maya", "last_name": "", "email": "maya@example.com", "weight": 1},
+                {"id": "2", "first_name": "Liam", "last_name": "", "email": "liam@example.com", "weight": 1},
+            ],
+            "total_amount": "240.00",
+        },
+    ]
+
+
+def _splitwise_demo_expenses() -> list[dict]:
+    return [
+        {
+            "id": "sw_exp_rail",
+            "description": "Eurostar Group Pass",
+            "cost": "260.00",
+            "currency_code": "GBP",
+            "users": [
+                {"user": {"first_name": "Alice", "last_name": "", "email": "alice@example.com"}, "owed_share": "130.00"},
+                {"user": {"first_name": "Bob", "last_name": "", "email": "bob@example.com"}, "owed_share": "130.00"},
+            ],
+        },
+        {
+            "id": "sw_exp_inr",
+            "description": "Mumbai Airport Transfer (INR -> USD)",
+            "cost": "90.00",
+            "currency_code": "INR",
+            "users": [
+                {"user": {"first_name": "Alice", "last_name": "", "email": "alice@example.com"}, "owed_share": "45.00"},
+                {"user": {"first_name": "Charlie", "last_name": "", "email": ""}, "owed_share": "45.00"},
+            ],
+        },
+    ]
+
+
+def _normalize_splitwise_currency(raw_currency: str) -> tuple[str, str | None]:
+    cur = str(raw_currency or "usd").strip().lower()
+    if cur in SUPPORTED_CURRENCIES:
+        return cur, None
+    return "usd", f"Splitwise currency '{cur.upper()}' is not supported for overseas settlement; normalized to USD. Confirm currency before submitting."
+
+
+@app.get("/api/splitwise/status")
+def splitwise_status():
+    user, err = _require_auth()
+    if err:
+        return err
+    conn_row = _get_splitwise_connection(user["id"])
+    connected = bool(conn_row and conn_row["access_token"])
+    with _get_db_conn() as conn:
+        synced_rows = conn.execute(
+            "SELECT external_id, title, currency, total_amount, synced_at "
+            "FROM external_sync_items WHERE user_id = ? AND provider = 'splitwise' ORDER BY id DESC",
+            (user["id"],),
+        ).fetchall()
+    return jsonify(
+        {
+            "connected": connected,
+            "oauth_configured": _is_splitwise_oauth_configured(),
+            "sandbox_demo": not _is_splitwise_oauth_configured(),
+            "mock_available": True,
+            "auto_sync_enabled": bool(conn_row["auto_sync_enabled"]) if conn_row else True,
+            "last_synced_at": conn_row["last_synced_at"] if conn_row else "",
+            "synced_items_count": len(synced_rows),
+            "synced_items": [dict(r) for r in synced_rows],
+            "profile": {
+                "splitwise_user_id": conn_row["splitwise_user_id"] if connected else "",
+                "name": conn_row["splitwise_name"] if connected else "",
+                "email": conn_row["splitwise_email"] if connected else "",
+            } if connected else None,
+        }
+    ), 200
+
+
+@app.post("/api/splitwise/demo-login")
+def splitwise_demo_login():
+    """Direct Splitwise portal login & auto-sync when Splitwise OAuth is in demo mode."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    demo_email = "splitwise.demo@example.com"
+    with _get_db_conn() as conn:
+        user_row = conn.execute("SELECT * FROM users WHERE email = ?", (demo_email,)).fetchone()
+        if not user_row:
+            cur = conn.execute(
+                "INSERT INTO users (name, email, phone, password_hash, google_sub, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("Splitwise Demo", demo_email, "", generate_password_hash(uuid.uuid4().hex), None, "user", now_iso),
+            )
+            conn.commit()
+            user_row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+        uid = user_row["id"]
+        conn.execute(
+            """
+            INSERT INTO splitwise_connections (user_id, splitwise_user_id, splitwise_name, splitwise_email, access_token, oauth_state, auto_sync_enabled, connected_at, updated_at)
+            VALUES (?, 'sw_demo_user', 'Splitwise Demo', ?, 'demo_token', '', 1, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                access_token = 'demo_token',
+                splitwise_user_id = 'sw_demo_user',
+                splitwise_name = 'Splitwise Demo',
+                splitwise_email = excluded.splitwise_email,
+                updated_at = excluded.updated_at
+            """,
+            (uid, demo_email, now_iso, now_iso),
+        )
+        conn.commit()
+    session["user_id"] = uid
+    sync_summary = _sync_splitwise_for_user(uid)
+    return jsonify({"user": _serialize_user(user_row), "sync": sync_summary}), 200
+
+
+@app.post("/api/splitwise/sync")
+def splitwise_sync():
+    user, err = _require_auth()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    if "auto_sync_enabled" in data:
+        enabled = 1 if data["auto_sync_enabled"] else 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with _get_db_conn() as conn:
+            conn.execute(
+                "UPDATE splitwise_connections SET auto_sync_enabled = ?, updated_at = ? WHERE user_id = ?",
+                (enabled, now_iso, user["id"]),
+            )
+            conn.commit()
+    summary = _sync_splitwise_for_user(user["id"])
+    return jsonify({"ok": True, **summary}), 200
+
+
+@app.get("/api/splitwise/auth/start")
+def splitwise_auth_start():
+    user, err = _require_auth()
+    if err:
+        return err
+    if not _is_splitwise_oauth_configured():
+        return jsonify(
+            {
+                "sandbox_demo": True,
+                "mock_available": True,
+                "message": "Splitwise OAuth is not configured; demo groups and expenses are ready to import.",
+            }
+        ), 200
+
+    state_token = uuid.uuid4().hex
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _get_db_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO splitwise_connections (user_id, oauth_state, connected_at, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET oauth_state = excluded.oauth_state, updated_at = excluded.updated_at
+            """,
+            (user["id"], state_token, now_iso, now_iso),
+        )
+        conn.commit()
+
+    auth_url = (
+        "https://secure.splitwise.com/oauth/authorize"
+        f"?response_type=code&client_id={quote(SPLITWISE_CLIENT_ID, safe='')}"
+        f"&redirect_uri={quote(SPLITWISE_REDIRECT_URI, safe='')}&state={quote(state_token, safe='')}"
+    )
+    return jsonify({"auth_url": auth_url}), 200
+
+
+@app.get("/api/splitwise/auth/callback")
+def splitwise_auth_callback():
+    user, err = _require_auth()
+    if err:
+        return err
+    if not _is_splitwise_oauth_configured():
+        return redirect("/?splitwise=demo")
+
+    code = request.args.get("code", "").strip()
+    state = request.args.get("state", "").strip()
+    conn_row = _get_splitwise_connection(user["id"])
+    if not code or not state or not conn_row or conn_row["oauth_state"] != state:
+        return jsonify({"error": "Invalid Splitwise OAuth state or code"}), 400
+
+    try:
+        token_resp = requests.post(
+            "https://secure.splitwise.com/oauth/token",
+            data={
+                "grant_type": "authorization_code",
+                "client_id": SPLITWISE_CLIENT_ID,
+                "client_secret": SPLITWISE_CLIENT_SECRET,
+                "redirect_uri": SPLITWISE_REDIRECT_URI,
+                "code": code,
+            },
+            timeout=10,
+        )
+        token_data = token_resp.json() if token_resp.ok else {}
+    except (requests.RequestException, ValueError):
+        return jsonify({"error": "Splitwise token exchange failed"}), 502
+
+    access_token = str(token_data.get("access_token", "")).strip()
+    if not access_token:
+        return jsonify({"error": "Splitwise did not return an access token"}), 502
+
+    me_data = _splitwise_api_get(access_token, "get_current_user") or {}
+    sw_user = me_data.get("user") or {}
+    sw_id = str(sw_user.get("id", ""))
+    sw_name = f"{sw_user.get('first_name', '')} {sw_user.get('last_name', '')}".strip() or "Splitwise User"
+    sw_email = str(sw_user.get("email", "")).strip().lower()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    with _get_db_conn() as conn:
+        conn.execute(
+            """
+            UPDATE splitwise_connections
+            SET splitwise_user_id = ?, splitwise_name = ?, splitwise_email = ?,
+                access_token = ?, oauth_state = '', updated_at = ?
+            WHERE user_id = ?
+            """,
+            (sw_id, sw_name, sw_email, access_token, now_iso, user["id"]),
+        )
+        conn.commit()
+    return redirect("/?splitwise=connected")
+
+
+@app.post("/api/splitwise/disconnect")
+def splitwise_disconnect():
+    user, err = _require_auth()
+    if err:
+        return err
+    with _get_db_conn() as conn:
+        conn.execute("DELETE FROM splitwise_connections WHERE user_id = ?", (user["id"],))
+        conn.commit()
+    return jsonify({"ok": True, "connected": False}), 200
+
+
+@app.get("/api/splitwise/groups")
+def splitwise_groups():
+    user, err = _require_auth()
+    if err:
+        return err
+    conn_row = _get_splitwise_connection(user["id"])
+    if conn_row and conn_row["access_token"]:
+        data = _splitwise_api_get(conn_row["access_token"], "get_groups")
+        if data and isinstance(data.get("groups"), list):
+            return jsonify({"groups": data["groups"], "source": "splitwise"}), 200
+    return jsonify({"groups": _splitwise_demo_groups(), "source": "demo"}), 200
+
+
+@app.get("/api/splitwise/expenses")
+def splitwise_expenses():
+    user, err = _require_auth()
+    if err:
+        return err
+    conn_row = _get_splitwise_connection(user["id"])
+    if conn_row and conn_row["access_token"]:
+        data = _splitwise_api_get(conn_row["access_token"], "get_expenses", params={"limit": 20})
+        if data and isinstance(data.get("expenses"), list):
+            return jsonify({"expenses": data["expenses"], "source": "splitwise"}), 200
+    return jsonify({"expenses": _splitwise_demo_expenses(), "source": "demo"}), 200
+
+
+@app.post("/api/splitwise/import")
+def splitwise_import():
+    user, err = _require_auth()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    kind = str(data.get("kind", "expense")).strip().lower()
+    item_id = str(data.get("id", "")).strip()
+    if not item_id:
+        return jsonify({"error": "id is required"}), 400
+
+    conn_row = _get_splitwise_connection(user["id"])
+    token = conn_row["access_token"] if conn_row else ""
+
+    if kind == "group":
+        groups = (_splitwise_api_get(token, "get_groups") or {}).get("groups") if token else None
+        if not isinstance(groups, list):
+            groups = _splitwise_demo_groups()
+        target = next((g for g in groups if str(g.get("id")) == item_id), None)
+        if not target:
+            return jsonify({"error": "Splitwise group not found"}), 404
+        title = str(target.get("name", "Splitwise Group")).strip()[:120]
+        currency, note = _normalize_splitwise_currency(target.get("currency_code", "usd"))
+        total_amount = str(target.get("total_amount", "100.00"))
+        participants = []
+        for m in target.get("members") or []:
+            full_name = f"{m.get('first_name', '')} {m.get('last_name', '')}".strip() or "Member"
+            email = str(m.get("email", "")).strip().lower()
+            participants.append(
+                {
+                    "name": full_name,
+                    "email": email if _valid_email(email) else "",
+                    "country_code": "+1",
+                    "phone_number": "",
+                    "weight": float(m.get("weight", 1) or 1),
+                }
+            )
+    else:
+        expenses = (_splitwise_api_get(token, "get_expenses", params={"limit": 20}) or {}).get("expenses") if token else None
+        if not isinstance(expenses, list):
+            expenses = _splitwise_demo_expenses()
+        target = next((e for e in expenses if str(e.get("id")) == item_id), None)
+        if not target:
+            return jsonify({"error": "Splitwise expense not found"}), 404
+        title = str(target.get("description", "Splitwise Expense")).strip()[:120]
+        currency, note = _normalize_splitwise_currency(target.get("currency_code", "usd"))
+        total_amount = str(target.get("cost", "100.00"))
+        participants = []
+        for u in target.get("users") or []:
+            uinfo = u.get("user") or {}
+            full_name = f"{uinfo.get('first_name', '')} {uinfo.get('last_name', '')}".strip() or "Member"
+            email = str(uinfo.get("email", "")).strip().lower()
+            owed = float(u.get("owed_share", 1) or 1)
+            participants.append(
+                {
+                    "name": full_name,
+                    "email": email if _valid_email(email) else "",
+                    "country_code": "+1",
+                    "phone_number": "",
+                    "weight": owed if owed > 0 else 1,
+                }
+            )
+
+    return jsonify(
+        {
+            "title": title,
+            "currency": currency,
+            "total_amount": total_amount,
+            "participants": participants,
+            "currency_note": note,
+        }
+    ), 200
 
 
 @app.get("/api/health")

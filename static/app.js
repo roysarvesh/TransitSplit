@@ -1327,6 +1327,39 @@
     }
   }
 
+  async function loadAdminSplitwiseConnections() {
+    const adminSplitwiseList = document.getElementById("adminSplitwiseList");
+    if (!adminSplitwiseList) return;
+    try {
+      const resp = await fetch("/api/admin/splitwise-connections");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      adminSplitwiseList.replaceChildren();
+      const conns = data.connections || [];
+      if (!conns.length) {
+        const li = document.createElement("li");
+        li.className = "activity-item";
+        li.textContent = "No Splitwise connections linked yet.";
+        adminSplitwiseList.appendChild(li);
+        return;
+      }
+      for (const c of conns) {
+        const li = document.createElement("li");
+        li.className = "activity-item";
+        const msg = document.createElement("span");
+        msg.textContent = `${c.user_email} → ${c.splitwise_name || c.splitwise_email} (synced: ${c.synced_items_count})`;
+        const ts = document.createElement("span");
+        ts.className = "activity-time tabular";
+        ts.textContent = (c.last_synced_at || c.connected_at || "").slice(0, 16);
+        li.appendChild(msg);
+        li.appendChild(ts);
+        adminSplitwiseList.appendChild(li);
+      }
+    } catch {
+      // Ignore transient errors
+    }
+  }
+
   async function loadAdminDashboard() {
     if (!currentUser || currentUser.role !== "admin") return;
     try {
@@ -1339,7 +1372,7 @@
         if (adminKpiPending) adminKpiPending.textContent = String(ov.pending_shares);
         if (adminKpiLogs) adminKpiLogs.textContent = String(ov.total_logs);
       }
-      await Promise.all([loadAdminUsers(), loadAdminLogs()]);
+      await Promise.all([loadAdminUsers(), loadAdminLogs(), loadAdminSplitwiseConnections()]);
     } catch {
       // Ignore transient admin load errors
     }
@@ -1747,7 +1780,171 @@
   }
   renderLandingPreview("usd3");
 
-  refreshAuthState();
+  // --- Splitwise Importer ---
+  const swStatusText = document.getElementById("swStatusText");
+  const swConnectBtn = document.getElementById("swConnectBtn");
+  const swDisconnectBtn = document.getElementById("swDisconnectBtn");
+  const swSyncBtn = document.getElementById("swSyncBtn");
+  const swPortalLoginBtn = document.getElementById("swPortalLoginBtn");
+  const swLoadBtn = document.getElementById("swLoadBtn");
+  const swPickerRow = document.getElementById("swPickerRow");
+  const swItemSelect = document.getElementById("swItemSelect");
+  const swImportBtn = document.getElementById("swImportBtn");
+  const swNote = document.getElementById("swNote");
+
+  async function refreshSplitwiseStatus() {
+    if (!currentUser || !swStatusText) return;
+    try {
+      const resp = await fetch("/api/splitwise/status");
+      if (!resp.ok) return;
+      const st = await resp.json();
+      if (st.connected && st.profile) {
+        const syncedCount = st.synced_items_count || 0;
+        swStatusText.textContent = `Connected (${st.profile.name || st.profile.email}) · ${syncedCount} synced`;
+        if (swConnectBtn) swConnectBtn.classList.add("hidden");
+        if (swDisconnectBtn) swDisconnectBtn.classList.remove("hidden");
+      } else {
+        swStatusText.textContent = st.oauth_configured ? "Not connected" : "Demo fixtures ready";
+        if (swConnectBtn) swConnectBtn.classList.remove("hidden");
+        if (swDisconnectBtn) swDisconnectBtn.classList.add("hidden");
+      }
+    } catch {
+      // Ignore transient status error
+    }
+  }
+
+  if (swPortalLoginBtn) {
+    swPortalLoginBtn.addEventListener("click", async () => {
+      swPortalLoginBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/splitwise/demo-login", { method: "POST" });
+        const data = await resp.json();
+        if (resp.ok && data.user) {
+          currentUser = data.user;
+          await onAuthenticated();
+        }
+      } finally {
+        swPortalLoginBtn.disabled = false;
+      }
+    });
+  }
+
+  if (swSyncBtn) {
+    swSyncBtn.addEventListener("click", async () => {
+      swSyncBtn.disabled = true;
+      const orig = swSyncBtn.textContent;
+      swSyncBtn.textContent = "Syncing...";
+      try {
+        const resp = await fetch("/api/splitwise/sync", { method: "POST" });
+        const data = await resp.json();
+        if (resp.ok && swNote) {
+          swNote.textContent = `Synced ${data.synced_new || 0} new (${data.total_synced || 0} total) from Splitwise.`;
+          swNote.classList.remove("hidden");
+        }
+        await refreshSplitwiseStatus();
+      } finally {
+        swSyncBtn.disabled = false;
+        swSyncBtn.textContent = orig;
+      }
+    });
+  }
+
+  if (swConnectBtn) {
+    swConnectBtn.addEventListener("click", async () => {
+      const resp = await fetch("/api/splitwise/auth/start");
+      const data = await resp.json();
+      if (data.auth_url) {
+        window.location.href = data.auth_url;
+      } else if (swNote) {
+        swNote.textContent = data.message || "Demo mode active — click Load Groups & Expenses.";
+        swNote.classList.remove("hidden");
+      }
+    });
+  }
+
+  if (swDisconnectBtn) {
+    swDisconnectBtn.addEventListener("click", async () => {
+      await fetch("/api/splitwise/disconnect", { method: "POST" });
+      await refreshSplitwiseStatus();
+    });
+  }
+
+  if (swLoadBtn && swItemSelect && swPickerRow) {
+    swLoadBtn.addEventListener("click", async () => {
+      swLoadBtn.disabled = true;
+      try {
+        const [gResp, eResp] = await Promise.all([
+          fetch("/api/splitwise/groups"),
+          fetch("/api/splitwise/expenses")
+        ]);
+        const gData = gResp.ok ? await gResp.json() : { groups: [] };
+        const eData = eResp.ok ? await eResp.json() : { expenses: [] };
+        swItemSelect.replaceChildren();
+        for (const g of gData.groups || []) {
+          const opt = document.createElement("option");
+          opt.value = `group:${g.id}`;
+          opt.textContent = `[Group] ${g.name} (${g.total_amount || ""} ${g.currency_code || ""})`;
+          swItemSelect.appendChild(opt);
+        }
+        for (const e of eData.expenses || []) {
+          const opt = document.createElement("option");
+          opt.value = `expense:${e.id}`;
+          opt.textContent = `[Expense] ${e.description} (${e.cost || ""} ${e.currency_code || ""})`;
+          swItemSelect.appendChild(opt);
+        }
+        swPickerRow.classList.remove("hidden");
+      } finally {
+        swLoadBtn.disabled = false;
+      }
+    });
+  }
+
+  if (swImportBtn && swItemSelect) {
+    swImportBtn.addEventListener("click", async () => {
+      const val = swItemSelect.value;
+      if (!val || !val.includes(":")) return;
+      const [kind, id] = val.split(":", 2);
+      swImportBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/splitwise/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind, id })
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.error || "Import failed");
+        titleInput.value = data.title || "Splitwise Import";
+        amountInput.value = data.total_amount || "100.00";
+        if (data.currency) currencySelect.value = data.currency.toLowerCase();
+        if (Array.isArray(data.participants) && data.participants.length > 0) {
+          participants = data.participants.map((p) => ({
+            name: p.name,
+            email: p.email || "",
+            country_code: p.country_code || "+1",
+            phone_number: p.phone_number || "",
+            weight: Number(p.weight) || 1
+          }));
+          customWeightsToggle.checked = participants.some((m) => m.weight !== participants[0].weight);
+        }
+        if (swNote) {
+          if (data.currency_note) {
+            swNote.textContent = data.currency_note;
+            swNote.classList.remove("hidden");
+          } else {
+            swNote.classList.add("hidden");
+          }
+        }
+        updateCurrencyAndModeUI();
+        renderParticipants();
+      } catch (err) {
+        showFormError(err.message);
+      } finally {
+        swImportBtn.disabled = false;
+      }
+    });
+  }
+
+  refreshAuthState().then(() => refreshSplitwiseStatus());
   checkHealth();
 
   // Initial render of Stage 01 configurator

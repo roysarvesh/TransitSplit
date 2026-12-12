@@ -108,7 +108,7 @@
         <div class="card-subtitle" style="margin-bottom:8px;">or continue with Google</div>
         <div id="googleSignInContainer" style="display:flex;justify-content:center;"></div>
         {% else %}
-        <div class="card-subtitle">Google Sign-In is disabled (set <code>GOOGLE_CLIENT_ID</code> in <code>.env</code> to enable).</div>
+        <button id="googlePlaceholderBtn" type="button" class="btn btn-secondary" style="width:100%;">Continue with Google</button>
         {% endif %}
       </div>
     </div>

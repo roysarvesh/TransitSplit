@@ -1570,6 +1570,16 @@
       });
       window.google.accounts.id.renderButton(googleSignInContainer, { theme: "outline", size: "large" });
     });
+  } else {
+    const googlePlaceholderBtn = document.getElementById("googlePlaceholderBtn");
+    if (googlePlaceholderBtn) {
+      googlePlaceholderBtn.addEventListener("click", () => {
+        if (authError) {
+          authError.textContent = "Google Sign-In is ready once GOOGLE_CLIENT_ID is added to .env.";
+          authError.classList.remove("hidden");
+        }
+      });
+    }
   }
 
   if (aiParseBtn && aiPromptInput) {

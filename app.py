@@ -35,6 +35,9 @@ except ValueError:
 SMTP_USER = os.getenv("SMTP_USER", "").strip()
 SMTP_PASS = os.getenv("SMTP_PASS", "").strip()
 SMTP_FROM = (os.getenv("SMTP_FROM", "") or SMTP_USER).strip()
+TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "").strip()
+TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER", "").strip()
 
 ZERO_DECIMAL_CURRENCIES = {
     "bif", "clp", "djf", "gnf", "jpy", "kmf", "krw",
@@ -64,6 +67,7 @@ DB_FILE = os.getenv(
 _store_lock = threading.Lock()
 BOOKINGS: dict[str, dict] = {}
 PROCESSED_EVENT_IDS: set[str] = set()
+ADMIN_AUDIT_LOGS: list[dict] = []
 
 
 def _get_db_conn() -> sqlite3.Connection:
@@ -73,7 +77,15 @@ def _get_db_conn() -> sqlite3.Connection:
     return conn
 
 
+def _admin_emails() -> set[str]:
+    raw = os.getenv("ADMIN_EMAILS", "admin@example.com")
+    return {e.strip().lower() for e in raw.split(",") if e.strip()}
+
+
 def _init_db() -> None:
+    db_dir = os.path.dirname(DB_FILE)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     with _get_db_conn() as conn:
         conn.execute(
             """
@@ -84,10 +96,41 @@ def _init_db() -> None:
                 phone TEXT DEFAULT '',
                 password_hash TEXT NOT NULL,
                 google_sub TEXT,
+                role TEXT NOT NULL DEFAULT 'user',
                 created_at TEXT NOT NULL
             )
             """
         )
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "role" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                booking_id TEXT NOT NULL,
+                share_id TEXT DEFAULT '',
+                message TEXT NOT NULL,
+                amount_minor INTEGER DEFAULT 0,
+                currency TEXT DEFAULT 'usd',
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+
+        # Idempotently seed or promote default admin account (admin@example.com / 12345)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        admin_row = conn.execute("SELECT id FROM users WHERE email = ?", ("admin@example.com",)).fetchone()
+        if admin_row:
+            conn.execute("UPDATE users SET role = 'admin' WHERE id = ?", (admin_row["id"],))
+        else:
+            conn.execute(
+                "INSERT INTO users (name, email, phone, password_hash, google_sub, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("Admin", "admin@example.com", "", generate_password_hash("12345"), None, "admin", now_iso),
+            )
         conn.commit()
 
 
@@ -100,6 +143,7 @@ def _serialize_user(row: sqlite3.Row) -> dict:
         "name": row["name"],
         "email": row["email"],
         "phone": row["phone"] or "",
+        "role": row["role"] if "role" in row.keys() else "user",
         "has_google": bool(row["google_sub"]),
         "created_at": row["created_at"],
     }
@@ -119,6 +163,61 @@ def _require_auth() -> tuple[dict | None, tuple | None]:
     if not user:
         return None, (jsonify({"error": "Authentication required"}), 401)
     return user, None
+
+
+def _require_admin() -> tuple[dict | None, tuple | None]:
+    user, err = _require_auth()
+    if err:
+        return None, err
+    if user.get("role") != "admin":
+        return None, (jsonify({"error": "Admin access required"}), 403)
+    return user, None
+
+
+def _create_notification(
+    user_id: int | None,
+    booking_id: str,
+    share_id: str,
+    message: str,
+    amount_minor: int = 0,
+    currency: str = "usd",
+) -> None:
+    if not user_id:
+        return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _get_db_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO notifications (user_id, booking_id, share_id, message, amount_minor, currency, is_read, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (user_id, booking_id, share_id, message, amount_minor, currency, now_iso),
+        )
+        conn.commit()
+
+
+def _notify_paid_share(booking: dict, share: dict) -> None:
+    uid = booking.get("userid")
+    if not uid:
+        return
+    _create_notification(
+        user_id=uid,
+        booking_id=booking["bookingid"],
+        share_id=share["shareid"],
+        message=f"{share['name']} paid {share['amountformatted']} for \"{booking['title']}\".",
+        amount_minor=int(share.get("amountcents", 0)),
+        currency=booking.get("currency", "usd"),
+    )
+    all_paid = booking.get("shares") and all(s.get("status") == "paid" for s in booking["shares"])
+    if all_paid:
+        _create_notification(
+            user_id=uid,
+            booking_id=booking["bookingid"],
+            share_id="",
+            message=f"All shares paid — \"{booking['title']}\" is now locked!",
+            amount_minor=int(booking.get("totalcents", 0)),
+            currency=booking.get("currency", "usd"),
+        )
 
 
 def _booking_accessible(booking: dict, user_id: int | None = None) -> bool:
@@ -204,6 +303,8 @@ def _load_state() -> None:
         if isinstance(data, dict):
             BOOKINGS.update(data.get("bookings") or {})
             PROCESSED_EVENT_IDS.update(data.get("processed_event_ids") or [])
+            ADMIN_AUDIT_LOGS.clear()
+            ADMIN_AUDIT_LOGS.extend(data.get("admin_audit_logs") or [])
             for booking in BOOKINGS.values():
                 _ensure_booking_shape(booking)
     except (OSError, ValueError):
@@ -219,7 +320,11 @@ def _save_state() -> None:
         tmp_path = f"{STATE_FILE}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(
-                {"bookings": BOOKINGS, "processed_event_ids": list(PROCESSED_EVENT_IDS)},
+                {
+                    "bookings": BOOKINGS,
+                    "processed_event_ids": list(PROCESSED_EVENT_IDS),
+                    "admin_audit_logs": ADMIN_AUDIT_LOGS[-500:],
+                },
                 fh,
             )
         os.replace(tmp_path, STATE_FILE)
@@ -249,6 +354,42 @@ def _is_smtp_configured() -> bool:
 
 def _valid_email(addr: str) -> bool:
     return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", addr.strip()))
+
+
+def _normalize_phone(country_code: str, phone_number: str) -> tuple[str, str, str]:
+    """Validate and normalize (country_code, phone_number) into (cc, local_digits, e164)."""
+    cc_digits = re.sub(r"\D", "", str(country_code or ""))
+    if not (1 <= len(cc_digits) <= 4):
+        raise ValueError("Valid country code (e.g. +1, +44, +65) is required")
+    local_digits = re.sub(r"\D", "", str(phone_number or ""))
+    if not (6 <= len(local_digits) <= 15):
+        raise ValueError("Valid phone number (6–15 digits) is required")
+    cc = f"+{cc_digits}"
+    return cc, local_digits, f"{cc}{local_digits}"
+
+
+def _is_sms_configured() -> bool:
+    return bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER)
+
+
+def _sms_url(phone_e164: str, body: str) -> str:
+    return f"sms:{quote(phone_e164, safe='+')}?body={quote(body, safe='')}"
+
+
+def _send_reminder_sms(phone_e164: str, body: str) -> str:
+    if not phone_e164 or not _is_sms_configured():
+        return "fallback"
+    try:
+        resp = requests.post(
+            f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json",
+            auth=(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN),
+            data={"From": TWILIO_FROM_NUMBER, "To": phone_e164, "Body": body},
+            timeout=10,
+        )
+        return "sent" if resp.ok else "fallback"
+    except requests.RequestException as exc:
+        app.logger.warning("SMS reminder failed (%s); using sms: fallback.", type(exc).__name__)
+        return "fallback"
 
 
 def _build_reminder(booking: dict, share: dict) -> tuple[str, str]:
@@ -304,11 +445,19 @@ def _dispatch_reminder(booking_id: str, share_id: str) -> dict | None:
         if not booking or not share:
             return None
         to_addr = str(share.get("email", "")).strip()
+        phone_e164 = str(share.get("phone_e164", "")).strip()
         subject, body = _build_reminder(booking, share)
         share_name = share["name"]
+        sms_body = (
+            f"TransitSplit reminder: {share['amountformatted']} for \"{booking['title']}\". "
+            f"Pay via Stripe: {share['paymenturl']}"
+        )
 
-    status = _send_reminder_email(to_addr, subject, body)
-    mailto = _mailto_url(to_addr, subject, body)
+    email_status = _send_reminder_email(to_addr, subject, body) if to_addr else "skipped"
+    sms_status = _send_reminder_sms(phone_e164, sms_body) if phone_e164 else "skipped"
+    mailto = _mailto_url(to_addr, subject, body) if to_addr else ""
+    sms_link = _sms_url(phone_e164, sms_body) if phone_e164 else ""
+    overall = "sent" if (email_status == "sent" or sms_status == "sent") else "fallback"
     now_iso = datetime.now(timezone.utc).isoformat()
 
     with _store_lock:
@@ -318,17 +467,26 @@ def _dispatch_reminder(booking_id: str, share_id: str) -> dict | None:
             count = int(current_share.get("reminder_count", 0)) + 1
             current_share["reminder_count"] = count
             current_share["last_reminded_at"] = now_iso
-            verb = "emailed" if status == "sent" else "drafted (SMTP not configured)"
-            _append_activity(current, f"Reminder {verb} to {share_name} ({count}x).", "info")
+            _append_activity(
+                current,
+                f"Reminder to {share_name} ({count}x): Email={email_status}, Phone={sms_status}.",
+                "info",
+            )
             _save_state()
 
-    result = {
+    result: dict = {
         "shareid": share_id,
         "name": share_name,
-        "status": status,
+        "status": overall,
+        "email_status": email_status,
+        "sms_status": sms_status,
+        "phone_e164": phone_e164,
+        "message_preview": sms_body,
     }
-    if status == "fallback":
+    if email_status == "fallback" and mailto:
         result["mailto_url"] = mailto
+    if sms_status == "fallback" and sms_link:
+        result["sms_url"] = sms_link
     return result
 
 
@@ -562,12 +720,13 @@ def auth_register():
         return jsonify({"error": "Password must be at least 6 characters"}), 400
 
     pw_hash = generate_password_hash(password)
+    role = "admin" if email in _admin_emails() else "user"
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
         with _get_db_conn() as conn:
             cur = conn.execute(
-                "INSERT INTO users (name, email, phone, password_hash, google_sub, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (name, email, phone, pw_hash, None, now_iso),
+                "INSERT INTO users (name, email, phone, password_hash, google_sub, role, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (name, email, phone, pw_hash, None, role, now_iso),
             )
             conn.commit()
             user_row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
@@ -666,6 +825,304 @@ def auth_me():
     return jsonify({"user": _current_user(), "google_enabled": bool(GOOGLE_CLIENT_ID)}), 200
 
 
+@app.get("/api/notifications")
+def get_notifications():
+    user, err = _require_auth()
+    if err:
+        return err
+    with _get_db_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, booking_id, share_id, message, amount_minor, currency, is_read, created_at "
+            "FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 50",
+            (user["id"],),
+        ).fetchall()
+    items = [
+        {
+            "id": r["id"],
+            "booking_id": r["booking_id"],
+            "share_id": r["share_id"],
+            "message": r["message"],
+            "amount_minor": r["amount_minor"],
+            "currency": r["currency"],
+            "is_read": bool(r["is_read"]),
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+    unread_count = sum(1 for item in items if not item["is_read"])
+    return jsonify({"notifications": items, "unread_count": unread_count}), 200
+
+
+@app.post("/api/notifications/read")
+def mark_notifications_read():
+    user, err = _require_auth()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    ids = data.get("ids")
+    with _get_db_conn() as conn:
+        if isinstance(ids, list) and ids:
+            clean_ids = [int(i) for i in ids if str(i).isdigit()]
+            if clean_ids:
+                placeholders = ",".join("?" for _ in clean_ids)
+                conn.execute(
+                    f"UPDATE notifications SET is_read = 1 WHERE user_id = ? AND id IN ({placeholders})",
+                    [user["id"], *clean_ids],
+                )
+        else:
+            conn.execute("UPDATE notifications SET is_read = 1 WHERE user_id = ?", (user["id"],))
+        conn.commit()
+    return jsonify({"ok": True, "unread_count": 0}), 200
+
+
+@app.get("/api/admin/overview")
+def admin_overview():
+    _, err = _require_admin()
+    if err:
+        return err
+    with _get_db_conn() as conn:
+        total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    with _store_lock:
+        active_bookings = [b for b in BOOKINGS.values() if not b.get("deleted", False)]
+        total_splits = len(active_bookings)
+        paid_shares = sum(1 for b in active_bookings for s in b.get("shares", []) if s.get("status") == "paid")
+        pending_shares = sum(1 for b in active_bookings for s in b.get("shares", []) if s.get("status") != "paid")
+        total_logs = sum(len(b.get("activity", [])) for b in active_bookings) + len(ADMIN_AUDIT_LOGS)
+    return jsonify(
+        {
+            "total_users": total_users,
+            "total_splits": total_splits,
+            "paid_shares": paid_shares,
+            "pending_shares": pending_shares,
+            "total_logs": total_logs,
+        }
+    ), 200
+
+
+@app.get("/api/admin/logs")
+def admin_logs():
+    _, err = _require_admin()
+    if err:
+        return err
+    filter_uid = request.args.get("user_id", "").strip()
+    filter_bid = request.args.get("booking_id", "").strip().lower()
+    filter_status = request.args.get("status", "").strip().lower()
+
+    with _get_db_conn() as conn:
+        user_rows = conn.execute("SELECT id, email, name FROM users").fetchall()
+    user_map = {r["id"]: {"email": r["email"], "name": r["name"]} for r in user_rows}
+
+    logs: list[dict] = []
+    with _store_lock:
+        for b in BOOKINGS.values():
+            if b.get("deleted", False):
+                continue
+            uid = b.get("userid")
+            if filter_uid and str(uid or "") != filter_uid:
+                continue
+            bid = b["bookingid"]
+            if filter_bid and filter_bid not in bid.lower():
+                continue
+            uinfo = user_map.get(uid, {"email": "guest", "name": "Guest"})
+            for entry in b.get("activity", []):
+                st = str(entry.get("status", "info")).lower()
+                if filter_status and st != filter_status:
+                    continue
+                logs.append(
+                    {
+                        "user_id": uid,
+                        "user_email": uinfo["email"],
+                        "user_name": uinfo["name"],
+                        "booking_id": bid,
+                        "booking_title": b["title"],
+                        "timestamp": entry.get("timestamp", ""),
+                        "status": st,
+                        "message": entry.get("message", ""),
+                        "eventid": entry.get("eventid", ""),
+                    }
+                )
+        for audit in ADMIN_AUDIT_LOGS:
+            uid = audit.get("owner_user_id")
+            if filter_uid and str(uid or "") != filter_uid:
+                continue
+            bid = str(audit.get("booking_id", ""))
+            if filter_bid and filter_bid not in bid.lower():
+                continue
+            st = str(audit.get("status", "admin_delete_split")).lower()
+            if filter_status and st != filter_status:
+                continue
+            uinfo = user_map.get(uid, {"email": "guest", "name": "Guest"})
+            logs.append(
+                {
+                    "user_id": uid,
+                    "user_email": uinfo["email"],
+                    "user_name": uinfo["name"],
+                    "booking_id": bid,
+                    "booking_title": audit.get("title", ""),
+                    "timestamp": audit.get("timestamp", ""),
+                    "status": st,
+                    "message": audit.get("message", ""),
+                    "eventid": "",
+                    "admin_id": audit.get("admin_id"),
+                    "admin_email": audit.get("admin_email", ""),
+                    "prior_paidcount": audit.get("prior_paidcount", 0),
+                    "paid_override": audit.get("paid_override", False),
+                }
+            )
+    logs.sort(key=lambda item: item["timestamp"], reverse=True)
+    return jsonify({"logs": logs[:300]}), 200
+
+
+@app.delete("/api/admin/bookings/<booking_id>")
+def admin_delete_booking(booking_id: str):
+    admin_user, err = _require_admin()
+    if err:
+        return err
+
+    plink_ids: set[str] = set()
+    hold_pi_ids: set[str] = set()
+    with _store_lock:
+        booking = BOOKINGS.get(booking_id)
+        if not booking or booking.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+
+        prior_paidcount = sum(1 for s in booking["shares"] if s.get("status") == "paid")
+        paid_override = prior_paidcount > 0
+        owner_uid = booking.get("userid")
+        title = booking.get("title", "")
+        totalamount = booking.get("totalamount", "")
+        currency = booking.get("currency", "usd")
+
+        for share in booking["shares"]:
+            if share.get("status") != "paid":
+                if share.get("payment_link_id"):
+                    plink_ids.add(share["payment_link_id"])
+                for rec in share.get("attempt_records", []):
+                    if rec.get("payment_link_id"):
+                        plink_ids.add(rec["payment_link_id"])
+            if share.get("status") == "authorized" and share.get("payment_intent_id"):
+                hold_pi_ids.add(share["payment_intent_id"])
+
+        booking["deleted"] = True
+        now_iso = datetime.now(timezone.utc).isoformat()
+        override_note = f" [ADMIN OVERRIDE: {prior_paidcount} paid share(s)]" if paid_override else ""
+        audit_entry = {
+            "status": "admin_delete_split",
+            "admin_id": admin_user["id"],
+            "admin_email": admin_user["email"],
+            "booking_id": booking_id,
+            "title": title,
+            "totalamount": totalamount,
+            "currency": currency,
+            "prior_paidcount": prior_paidcount,
+            "paid_override": paid_override,
+            "owner_user_id": owner_uid,
+            "timestamp": now_iso,
+            "message": (
+                f"Admin {admin_user['email']} deleted split '{title}' ({totalamount}, "
+                f"owner user_id={owner_uid}, prior_paidcount={prior_paidcount}){override_note}."
+            ),
+        }
+        ADMIN_AUDIT_LOGS.append(audit_entry)
+        _save_state()
+
+    try:
+        client = _get_stripe_client()
+    except RuntimeError:
+        client = None
+
+    if client:
+        for plink_id in plink_ids:
+            _deactivate_payment_link(client, plink_id)
+        for pi_id in hold_pi_ids:
+            try:
+                client.v1.payment_intents.cancel(pi_id)
+            except stripe.StripeError as exc:
+                app.logger.warning("Could not cancel uncaptured hold (%s)", type(exc).__name__)
+
+    return jsonify(
+        {
+            "bookingid": booking_id,
+            "deleted": True,
+            "prior_paidcount": prior_paidcount,
+            "paid_override": paid_override,
+        }
+    ), 200
+
+
+@app.get("/api/admin/users")
+def admin_list_users():
+    _, err = _require_admin()
+    if err:
+        return err
+    q = request.args.get("q", "").strip().lower()
+    with _get_db_conn() as conn:
+        rows = conn.execute("SELECT * FROM users ORDER BY id DESC").fetchall()
+
+    with _store_lock:
+        split_counts: dict[int, int] = {}
+        for b in BOOKINGS.values():
+            if not b.get("deleted", False) and b.get("userid"):
+                uid = int(b["userid"])
+                split_counts[uid] = split_counts.get(uid, 0) + 1
+
+    users_out = []
+    for r in rows:
+        u = _serialize_user(r)
+        if q and q not in u["name"].lower() and q not in u["email"].lower():
+            continue
+        u["auth_type"] = "google" if u["has_google"] else "password"
+        u["split_count"] = split_counts.get(u["id"], 0)
+        users_out.append(u)
+    return jsonify({"users": users_out}), 200
+
+
+@app.get("/api/admin/users/<int:user_id>")
+def admin_get_user(user_id: int):
+    _, err = _require_admin()
+    if err:
+        return err
+    with _get_db_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not row:
+        return jsonify({"error": "User not found"}), 404
+    user_info = _serialize_user(row)
+    user_info["auth_type"] = "google" if user_info["has_google"] else "password"
+
+    splits = []
+    logs = []
+    with _store_lock:
+        for b in BOOKINGS.values():
+            if not b.get("deleted", False) and b.get("userid") == user_id:
+                s = _serialize_booking(b)
+                splits.append(
+                    {
+                        "bookingid": s["bookingid"],
+                        "title": s["title"],
+                        "totalamount": s["totalamount"],
+                        "currency": s["currency"],
+                        "status": s["status"],
+                        "paidcount": s["paidcount"],
+                        "totalshares": s["totalshares"],
+                        "locked": s["locked"],
+                        "createdat": s["createdat"],
+                    }
+                )
+                for entry in b.get("activity", []):
+                    logs.append(
+                        {
+                            "booking_id": s["bookingid"],
+                            "booking_title": s["title"],
+                            "timestamp": entry.get("timestamp", ""),
+                            "status": entry.get("status", "info"),
+                            "message": entry.get("message", ""),
+                        }
+                    )
+    splits.sort(key=lambda x: x["createdat"], reverse=True)
+    logs.sort(key=lambda x: x["timestamp"], reverse=True)
+    return jsonify({"user": user_info, "splits": splits, "logs": logs[:100]}), 200
+
+
 @app.get("/api/health")
 def health():
     with _store_lock:
@@ -713,21 +1170,32 @@ def create_split():
 
     members: list[str] = []
     emails: list[str] = []
+    country_codes: list[str] = []
+    phone_numbers: list[str] = []
+    phone_e164s: list[str] = []
     weights: list[Decimal] = []
     for item in raw_members:
         if isinstance(item, dict):
             name = str(item.get("name", "")).strip()
-            email = str(item.get("email", "")).strip()
+            email = str(item.get("email", "")).strip().lower()
+            raw_cc = str(item.get("country_code", "")).strip()
+            raw_phone = str(item.get("phone_number", item.get("phone", ""))).strip()
             raw_weight = item.get("weight", 1)
         else:
             name = str(item).strip()
             email = ""
+            raw_cc = ""
+            raw_phone = ""
             raw_weight = 1
         if name:
             if len(name) > 80:
                 return jsonify({"error": "Participant names must be 80 characters or fewer"}), 400
-            if email and ("@" not in email or "." not in email.split("@")[-1]):
-                return jsonify({"error": f"Invalid email for member '{name}'"}), 400
+            if not email or not _valid_email(email):
+                return jsonify({"error": f"A valid email address is required for '{name}'"}), 400
+            try:
+                cc, local_digits, e164 = _normalize_phone(raw_cc, raw_phone)
+            except ValueError as exc:
+                return jsonify({"error": f"{exc} (for '{name}')"}), 400
             try:
                 weight = Decimal(str(raw_weight))
             except (InvalidOperation, ValueError, TypeError):
@@ -736,6 +1204,9 @@ def create_split():
                 return jsonify({"error": f"Weight for member '{name}' must be positive"}), 400
             members.append(name)
             emails.append(email)
+            country_codes.append(cc)
+            phone_numbers.append(local_digits)
+            phone_e164s.append(e164)
             weights.append(weight)
     if not members:
         return jsonify({"error": "At least one non-empty member name is required"}), 400
@@ -760,8 +1231,8 @@ def create_split():
     shares: list[dict] = []
 
     try:
-        for idx, (member_name, member_email, member_weight, share_cents) in enumerate(
-            zip(members, emails, weights, share_amounts), start=1
+        for idx, (member_name, member_email, cc, local_num, e164, member_weight, share_cents) in enumerate(
+            zip(members, emails, country_codes, phone_numbers, phone_e164s, weights, share_amounts), start=1
         ):
             share_id = f"sh_{idx}_{uuid.uuid4().hex[:8]}"
             payment_url, stripe_object_id, customer_id = _create_stripe_share_payment(
@@ -783,6 +1254,9 @@ def create_split():
                     "shareid": share_id,
                     "name": member_name,
                     "email": member_email,
+                    "country_code": cc,
+                    "phone_number": local_num,
+                    "phone_e164": e164,
                     "customerid": customer_id,
                     "weight": float(member_weight),
                     "amountcents": share_cents,
@@ -959,19 +1433,30 @@ def update_booking(bookingid: str):
 
         members: list[str] = []
         emails: list[str] = []
+        country_codes: list[str] = []
+        phone_numbers: list[str] = []
+        phone_e164s: list[str] = []
         weights: list[Decimal] = []
         for item in raw_members:
             if isinstance(item, dict):
                 name = str(item.get("name", "")).strip()
-                email = str(item.get("email", "")).strip()
+                email = str(item.get("email", "")).strip().lower()
+                raw_cc = str(item.get("country_code", "")).strip()
+                raw_phone = str(item.get("phone_number", item.get("phone", ""))).strip()
                 raw_weight = item.get("weight", 1)
             else:
                 name = str(item).strip()
                 email = ""
+                raw_cc = ""
+                raw_phone = ""
                 raw_weight = 1
             if name:
-                if email and ("@" not in email or "." not in email.split("@")[-1]):
-                    return jsonify({"error": f"Invalid email for member '{name}'"}), 400
+                if not email or not _valid_email(email):
+                    return jsonify({"error": f"A valid email address is required for '{name}'"}), 400
+                try:
+                    cc, local_digits, e164 = _normalize_phone(raw_cc, raw_phone)
+                except ValueError as exc:
+                    return jsonify({"error": f"{exc} (for '{name}')"}), 400
                 try:
                     weight = Decimal(str(raw_weight))
                 except (InvalidOperation, ValueError, TypeError):
@@ -980,6 +1465,9 @@ def update_booking(bookingid: str):
                     return jsonify({"error": f"Weight for member '{name}' must be positive"}), 400
                 members.append(name)
                 emails.append(email)
+                country_codes.append(cc)
+                phone_numbers.append(local_digits)
+                phone_e164s.append(e164)
                 weights.append(weight)
         if not members:
             return jsonify({"error": "At least one non-empty member name is required"}), 400
@@ -1004,8 +1492,8 @@ def update_booking(bookingid: str):
     # Create fresh Stripe payment surfaces for the edited shares
     new_shares: list[dict] = []
     try:
-        for idx, (member_name, member_email, member_weight, share_cents) in enumerate(
-            zip(members, emails, weights, share_amounts), start=1
+        for idx, (member_name, member_email, cc, local_num, e164, member_weight, share_cents) in enumerate(
+            zip(members, emails, country_codes, phone_numbers, phone_e164s, weights, share_amounts), start=1
         ):
             share_id = f"sh_{idx}_r{edit_rev}_{uuid.uuid4().hex[:6]}"
             payment_url, stripe_object_id, customer_id = _create_stripe_share_payment(
@@ -1027,6 +1515,9 @@ def update_booking(bookingid: str):
                     "shareid": share_id,
                     "name": member_name,
                     "email": member_email,
+                    "country_code": cc,
+                    "phone_number": local_num,
+                    "phone_e164": e164,
                     "customerid": customer_id,
                     "weight": float(member_weight),
                     "amountcents": share_cents,
@@ -1272,6 +1763,7 @@ def capture_booking_holds(bookingid: str):
                 share["status"] = "paid"
                 share["payment_intent_id"] = captured_ids[sid]
                 _append_activity(current, f"Captured authorized hold for {share['name']}.", "paid")
+                _notify_paid_share(current, share)
         _save_state()
         payload = _serialize_booking(current)
 
@@ -1460,6 +1952,48 @@ def get_booking(bookingid: str):
     return jsonify(payload), 200
 
 
+@app.patch("/api/shares/<share_id>/contact")
+def update_share_contact(share_id: str):
+    """Inline edit for participant email and international phone on any share."""
+    user, err = _require_auth()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email", "")).strip().lower()
+    raw_cc = str(data.get("country_code", "")).strip()
+    raw_phone = str(data.get("phone_number", data.get("phone", ""))).strip()
+
+    if not email or not _valid_email(email):
+        return jsonify({"error": "A valid email address is required"}), 400
+    try:
+        cc, local_digits, e164 = _normalize_phone(raw_cc, raw_phone)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    with _store_lock:
+        booking = next(
+            (
+                b for b in BOOKINGS.values()
+                if not b.get("deleted", False)
+                and _booking_accessible(b, user["id"])
+                and any(s["shareid"] == share_id for s in b["shares"])
+            ),
+            None,
+        )
+        if not booking:
+            return jsonify({"error": "Share not found"}), 404
+        target_share = next(s for s in booking["shares"] if s["shareid"] == share_id)
+        target_share["email"] = email
+        target_share["country_code"] = cc
+        target_share["phone_number"] = local_digits
+        target_share["phone_e164"] = e164
+        _append_activity(booking, f"Updated contact details for {target_share['name']} ({share_id}).", "info")
+        _save_state()
+        payload = _serialize_booking(booking)
+
+    return jsonify(payload), 200
+
+
 @app.post("/api/shares/<share_id>/remind")
 def remind_share(share_id: str):
     user, err = _require_auth()
@@ -1502,11 +2036,17 @@ def remind_share(share_id: str):
 
     resp_payload: dict = {
         "status": res["status"],
+        "email_status": res["email_status"],
+        "sms_status": res["sms_status"],
+        "phone_e164": res["phone_e164"],
+        "message_preview": res["message_preview"],
         "shareid": share_id,
         "booking": serialized,
     }
     if "mailto_url" in res:
         resp_payload["mailto_url"] = res["mailto_url"]
+    if "sms_url" in res:
+        resp_payload["sms_url"] = res["sms_url"]
     return jsonify(resp_payload), 200
 
 
@@ -1610,24 +2150,25 @@ def _deterministic_parse_split(prompt: str) -> dict:
             pct_overrides[who] = pct
 
     participants: list[dict] = []
+    each_other = 1.0
     if pct_overrides and len(pct_overrides) < len(names):
         used_pct = sum(pct_overrides.values())
         remaining_pct = max(1.0, 100.0 - used_pct)
         other_count = len(names) - len(pct_overrides)
         each_other = round(remaining_pct / other_count, 2)
-        for name in names:
-            participants.append({
-                "name": name,
-                "email": email_map.get(name, ""),
-                "weight": pct_overrides.get(name, each_other),
-            })
-    else:
-        for name in names:
-            participants.append({
-                "name": name,
-                "email": email_map.get(name, ""),
-                "weight": 1,
-            })
+
+    for name in names:
+        if pct_overrides and len(pct_overrides) < len(names):
+            w = pct_overrides.get(name, each_other)
+        else:
+            w = 1
+        participants.append({
+            "name": name,
+            "email": email_map.get(name, ""),
+            "country_code": "+1",
+            "phone_number": "",
+            "weight": w,
+        })
 
     title = "Group Split"
     title_match = re.search(
@@ -1663,9 +2204,13 @@ def _normalize_parsed_split(parsed: dict, source: str) -> dict | None:
             if isinstance(p, dict) and str(p.get("name", "")).strip():
                 w = float(p.get("weight", 1))
                 raw_email = str(p.get("email", "")).strip().lower()
+                raw_cc = str(p.get("country_code", "+1")).strip() or "+1"
+                raw_phone = re.sub(r"\D", "", str(p.get("phone_number", "")).strip())
                 participants.append({
                     "name": str(p["name"]).strip(),
                     "email": raw_email if _valid_email(raw_email) else "",
+                    "country_code": raw_cc if raw_cc.startswith("+") else f"+{re.sub(r'[^0-9]', '', raw_cc) or '1'}",
+                    "phone_number": raw_phone,
                     "weight": w if w > 0 else 1,
                 })
         if not participants:
@@ -2003,8 +2548,11 @@ def stripe_webhook():
                             if effective_status == "refunded":
                                 share["status"] = "refunded"
                             elif effective_status == "paid":
+                                was_paid = share["status"] == "paid"
                                 share["status"] = "paid"
                                 booking["deleted"] = False
+                                if not was_paid:
+                                    _notify_paid_share(booking, share)
                             elif share["status"] != "paid":
                                 share["status"] = effective_status
 

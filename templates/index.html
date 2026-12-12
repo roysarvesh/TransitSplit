@@ -14,7 +14,7 @@
   <header class="topbar">
     <div class="topbar-inner">
       <a class="brand" href="/" aria-label="TransitSplit home"><span class="brand-mark" aria-hidden="true">TS</span><span class="brand-copy"><strong>TransitSplit</strong><small>Settlement studio / 2026</small></span></a>
-      <div class="topbar-actions"><span id="authChip" class="auth-chip hidden"><span id="authUserLabel"></span><button id="authLogoutBtn" type="button" class="btn btn-secondary">Sign out</button></span><button id="themeToggle" type="button" class="btn btn-secondary" aria-pressed="false">Dark Mode</button></div>
+      <div class="topbar-actions"><button id="adminViewToggle" type="button" class="btn btn-secondary hidden">Customer Workspace</button><div id="notifWrap" class="notif-wrap hidden"><button id="notifBtn" type="button" class="btn btn-secondary">Notifications <span id="notifBadge" class="notif-badge hidden">0</span></button><div id="notifDrawer" class="notif-drawer hidden" role="region" aria-label="Payment notifications"><div class="panel-topline"><span>Payment Notifications</span><button id="notifMarkReadBtn" type="button" class="btn btn-secondary" style="padding:4px 8px;font-size:.68rem;">Mark all read</button></div><ul id="notifList" class="notif-list"></ul></div></div><span id="authChip" class="auth-chip hidden"><span id="authUserLabel"></span><button id="authLogoutBtn" type="button" class="btn btn-secondary">Sign out</button></span><button id="themeToggle" type="button" class="btn btn-secondary" aria-pressed="false">Dark Mode</button></div>
     </div>
   </header>
 
@@ -123,7 +123,7 @@
         <form id="splitForm" novalidate><div class="field field-wide"><label for="title">Booking / itinerary title</label><input id="title" name="title" type="text" value="Tokyo Group Rail &amp; Tour Pass" required /></div><div class="field-grid"><div class="field"><label for="totalamount">Total amount</label><input id="totalamount" name="totalamount" type="number" step="0.01" min="0.01" value="100.00" required /></div><div class="field"><label for="currency">Currency / region</label><select id="currency" name="currency"><option value="usd" selected>USD — US Dollar</option><option value="eur">EUR — Euro</option><option value="gbp">GBP — British Pound</option><option value="sgd">SGD — Singapore Dollar</option><option value="cad">CAD — Canadian Dollar</option><option value="aud">AUD — Australian Dollar</option></select></div></div><div class="field"><div id="guardrailNote" class="guardrail"></div></div>
           <div class="field"><label>Payment mode</label><div class="segmented" role="radiogroup" aria-label="Stripe Payment Flow"><label class="mode-option"><input type="radio" name="mode" value="checkout" checked /><span class="mode-card"><b>Checkout Session</b><small>One-time hosted session</small></span></label><label class="mode-option"><input type="radio" name="mode" value="link" /><span class="mode-card"><b>Payment Link</b><small>Reusable shareable link</small></span></label></div><p id="modeMicrocopy" class="field-note"></p></div>
           <div class="field"><label class="toggle-wrap"><input id="manualCaptureToggle" type="checkbox" /><span>Hold &amp; Capture Later (authorize first, capture when group is ready)</span></label></div>
-          <div class="field"><div class="participants-header"><label>Participants &amp; live share preview</label><div style="display:flex;gap:12px;align-items:center;"><label class="toggle-wrap"><input id="includeEmailsToggle" type="checkbox" checked /><span>Emails</span></label><label class="toggle-wrap"><input id="customWeightsToggle" type="checkbox" /><span>Custom weights</span></label></div></div><div id="participantList" class="participant-list"></div><button id="addParticipantBtn" type="button" class="btn btn-secondary">+ Add participant</button></div><div class="preview-bar tabular"><span>Minor units <strong id="previewTotalMinor">0 cents</strong></span><span id="previewSumCheck">Exact sum: 0.00 USD</span></div><div id="guardPanel" class="nudge-panel hidden" style="display:none;" aria-hidden="true"><div class="panel-topline"><span>Settlement Guard</span><span id="guardSource" class="mono"></span></div><div id="guardRecommendations" class="card-subtitle"></div></div><div style="display:flex;gap:10px;align-items:center;"><button id="submitBtn" type="submit" class="btn btn-primary"><span id="submitSpinner" class="spinner hidden" aria-hidden="true"></span><span id="submitLabel">Generate participant links</span><span aria-hidden="true">↗</span></button><button id="cancelEditBtn" type="button" class="btn btn-secondary hidden" style="white-space:nowrap;">Cancel Edit</button></div>
+          <div class="field"><div class="participants-header"><label>Participants &amp; live share preview (Email &amp; Phone required)</label><label class="toggle-wrap"><input id="customWeightsToggle" type="checkbox" /><span>Custom weights</span></label></div><div id="participantList" class="participant-list"></div><button id="addParticipantBtn" type="button" class="btn btn-secondary">+ Add participant</button></div><div class="preview-bar tabular"><span>Minor units <strong id="previewTotalMinor">0 cents</strong></span><span id="previewSumCheck">Exact sum: 0.00 USD</span></div><div id="guardPanel" class="nudge-panel hidden" style="display:none;" aria-hidden="true"><div class="panel-topline"><span>Settlement Guard</span><span id="guardSource" class="mono"></span></div><div id="guardRecommendations" class="card-subtitle"></div></div><div style="display:flex;gap:10px;align-items:center;"><button id="submitBtn" type="submit" class="btn btn-primary"><span id="submitSpinner" class="spinner hidden" aria-hidden="true"></span><span id="submitLabel">Generate participant links</span><span aria-hidden="true">↗</span></button><button id="cancelEditBtn" type="button" class="btn btn-secondary hidden" style="white-space:nowrap;">Cancel Edit</button></div>
         </form>
       </div>
     </section>
@@ -131,8 +131,56 @@
       <div class="stage-index">02</div><div class="stage-intro"><div class="eyebrow">Distribute with intent</div><h2 id="trackerHeading">Participant<br /><em>Shares &amp; Links</em></h2><p>Every participant gets a clear amount, a traceable share ID, and a payment surface built for forwarding.</p><div class="stage-rule"></div><p class="micro-note">Copy once. Re-issue safely.<br />No secret keys in the browser.</p></div>
       <div class="tracker-panel"><div id="liveAnnouncer" class="sr-only" aria-live="polite"></div><div id="trackerError" class="error-banner hidden" role="alert"></div><div class="split-switcher"><label for="savedSplitsSelect">Active / Saved Splits</label><select id="savedSplitsSelect" aria-label="Active or saved split" disabled><option value="">No saved splits</option></select></div><div id="trackerEmpty" class="empty-state"><span class="empty-number">02 / —</span><h3>Waiting for a live brief</h3><p>Create a split in stage 01 to generate individual links and begin settlement tracking.</p></div><div id="trackerContent" class="hidden"><div class="booking-head"><div><div class="eyebrow">Active booking</div><h3 id="bookingTitle"></h3><div class="booking-meta"><span>ID <code id="bookingIdText" class="mono"></code></span><span>Total <strong id="bookingTotal" class="tabular"></strong></span><span>Mode <strong id="bookingMode"></strong></span></div></div><span id="lockPill" class="status-pill pill-pending">OPEN — AWAITING SHARES</span></div><div class="progress-wrap"><div class="progress-labels tabular"><span id="progressLabel">0 / 0 shares paid</span><span id="pollLabel">Auto-polling every 3s</span></div><div id="progressTrack" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="progressFill" class="progress-fill"></div></div></div><div class="tracker-actions"><button id="refreshNowBtn" type="button" class="btn btn-secondary">Refresh now ↻</button><button id="captureHoldsBtn" type="button" class="btn btn-checkout hidden">Capture Holds</button><button id="cancelHoldsBtn" type="button" class="btn btn-secondary hidden">Release Holds</button><button id="editSplitBtn" type="button" class="btn btn-secondary hidden">Edit Split</button><button id="deleteSplitBtn" type="button" class="btn btn-reissue">Delete Split</button></div><p id="editLockNote" class="field-note hidden" style="margin-bottom:12px;">Editing and deletion are locked once any participant share is paid.</p><div id="nudgePanel" class="nudge-panel hidden"><div class="panel-topline"><span>Settlement Concierge</span><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span id="nudgeSummary" class="mono"></span><button id="remindAllBtn" type="button" class="btn btn-checkout">Send All Reminders</button><span id="remindAllStatus" class="reminder-status" aria-live="polite"></span></div></div><div id="nudgeRecommendations" class="card-subtitle"></div><div id="nudgeList" class="nudge-list"></div></div><div id="shareList" class="share-list"></div><details class="testcards-bar"><summary>Demo test cards / one-click copy</summary><div class="testcards-grid"><button type="button" class="btn btn-secondary copy-card-btn" data-card="4242424242424242">Success / 4242</button><button type="button" class="btn btn-secondary copy-card-btn" data-card="4000000000000002">Decline / 0002</button><button type="button" class="btn btn-secondary copy-card-btn" data-card="4000000000003220">3DS / 3220</button></div></details></div></div>
     </section>
-    <section id="stage-03" class="stage stage-log" aria-labelledby="logHeading"><div class="stage-index">03</div><div class="stage-intro"><div class="eyebrow">Observe the handoff</div><h2 id="logHeading">Live Webhook<br /><em>Settlement &amp; Log</em></h2><p>Stripe events, guardrails, retries, and the final lock state in one concise operational timeline.</p></div><div class="log-panel"><div class="panel-topline"><span>Event stream</span><label class="toggle-wrap log-toggle"><input id="showLogs" type="checkbox" checked /><span>Show activity log</span></label><span class="live-indicator"><i></i> LIVE</span></div><details id="activityPanel" class="activity-panel" open><summary>Live event / guardrail activity</summary><ul id="activityList" class="activity-list"><li class="activity-item"><span>Settlement log will appear here after a brief is created.</span><span class="activity-time tabular">--:--:--</span></li></ul></details></div></section>
+    <section id="stage-03" class="stage stage-log" aria-labelledby="logHeading"><div class="stage-index">03</div><div class="stage-intro"><div class="eyebrow">Observe the handoff</div><h2 id="logHeading">Live Webhook<br /><em>Settlement &amp; Log</em></h2><p>Stripe events, guardrails, retries, and the final lock state in one concise operational timeline.</p></div><div class="log-panel"><div class="panel-topline"><span>Event stream</span><label class="toggle-wrap log-toggle"><input id="showLogs" type="checkbox" /><span>Show activity log</span></label><span class="live-indicator"><i></i> LIVE</span></div><details id="activityPanel" class="activity-panel" open><summary>Live event / guardrail activity</summary><ul id="activityList" class="activity-list"><li class="activity-item"><span>Settlement log will appear here after a brief is created.</span><span class="activity-time tabular">--:--:--</span></li></ul></details></div></section>
   </main>
+
+  <!-- Admin Dashboard View (admin role only) -->
+  <section id="adminDashboard" class="shell hidden" aria-labelledby="adminHeading">
+    <div class="hero" style="padding:48px 0 28px;">
+      <div class="eyebrow">Operations &amp; Audit</div>
+      <h1 id="adminHeading" style="font-size:clamp(2.2rem,5vw,3.8rem);margin:10px 0 12px;">Admin <em>Dashboard</em></h1>
+      <p class="landing-lead" style="margin-bottom:0;">Inspect registered users, cross-user splits, and full webhook &amp; activity logs.</p>
+    </div>
+
+    <div class="admin-kpis tabular">
+      <div class="admin-kpi"><span>Total Users</span><strong id="adminKpiUsers">0</strong></div>
+      <div class="admin-kpi"><span>Active Splits</span><strong id="adminKpiSplits">0</strong></div>
+      <div class="admin-kpi"><span>Paid Shares</span><strong id="adminKpiPaid">0</strong></div>
+      <div class="admin-kpi"><span>Unpaid Shares</span><strong id="adminKpiPending">0</strong></div>
+      <div class="admin-kpi"><span>Total Logs</span><strong id="adminKpiLogs">0</strong></div>
+    </div>
+
+    <div class="admin-grid">
+      <div class="builder-panel">
+        <div class="panel-topline"><span>Users Panel</span><span class="mono">SQLITE</span></div>
+        <div class="field" style="margin-bottom:12px;">
+          <input id="adminUserSearch" type="text" placeholder="Search users by name or email..." aria-label="Search users" />
+        </div>
+        <div id="adminUsersList" class="admin-users-list"></div>
+        <div id="adminUserDetail" class="admin-user-detail hidden"></div>
+      </div>
+
+      <div class="tracker-panel">
+        <div class="panel-topline"><span>All Logs Inspector</span><button id="adminLogsRefreshBtn" type="button" class="btn btn-secondary" style="padding:4px 10px;font-size:.7rem;">Refresh</button></div>
+        <div class="admin-filters">
+          <input id="adminLogUserFilter" type="text" placeholder="User ID" aria-label="Filter by user ID" />
+          <input id="adminLogBookingFilter" type="text" placeholder="Booking ID" aria-label="Filter by booking ID" />
+          <select id="adminLogStatusFilter" aria-label="Filter by status">
+            <option value="">All statuses</option>
+            <option value="paid">paid</option>
+            <option value="failed">failed</option>
+            <option value="authorized">authorized</option>
+            <option value="refunded">refunded</option>
+            <option value="admin_delete_split">admin_delete_split</option>
+            <option value="info">info</option>
+          </select>
+        </div>
+        <ul id="adminLogsList" class="activity-list" style="max-height:460px;"></ul>
+      </div>
+    </div>
+  </section>
+
+  <div id="notifToast" class="notif-toast hidden" role="status" aria-live="polite"></div>
   <script src="{{ url_for('static', filename='app.js', v='20261211-2') }}" defer></script>
 </body>
 </html>

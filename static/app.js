@@ -105,10 +105,36 @@
   const liveAnnouncer = document.getElementById("liveAnnouncer");
 
   // State
+  const COUNTRY_CODES = [
+    ["+1", "+1 (US/CA)"],
+    ["+44", "+44 (UK)"],
+    ["+65", "+65 (SG)"],
+    ["+61", "+61 (AU)"],
+    ["+49", "+49 (DE)"],
+    ["+33", "+33 (FR)"],
+    ["+91", "+91 (IN)"],
+    ["+81", "+81 (JP)"],
+    ["+971", "+971 (UAE)"]
+  ];
+
+  function buildCountryCodeSelect(selectedCode, onChange) {
+    const sel = document.createElement("select");
+    sel.setAttribute("aria-label", "Country code");
+    for (const [val, label] of COUNTRY_CODES) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = label;
+      if (val === selectedCode) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    sel.addEventListener("change", (e) => onChange(e.target.value));
+    return sel;
+  }
+
   let participants = [
-    { name: "Alice", email: "", weight: 1 },
-    { name: "Bob", email: "", weight: 1 },
-    { name: "Charlie", email: "", weight: 1 }
+    { name: "Alice", email: "", country_code: "+1", phone_number: "", weight: 1 },
+    { name: "Bob", email: "", country_code: "+1", phone_number: "", weight: 1 },
+    { name: "Charlie", email: "", country_code: "+1", phone_number: "", weight: 1 }
   ];
   let activeBookingId = null;
   let currentBookingData = null;
@@ -208,15 +234,14 @@
 
   function renderParticipants() {
     const useWeights = customWeightsToggle.checked;
-    const useEmails = includeEmailsToggle && includeEmailsToggle.checked;
     participantList.replaceChildren();
 
     participants.forEach((member, idx) => {
       const row = document.createElement("div");
       row.className = `participant-row${useWeights ? " with-weight" : ""}`;
-      if (useEmails) {
-        row.style.gridTemplateColumns = useWeights ? "1fr 1.1fr 84px auto auto" : "1fr 1.1fr auto auto";
-      }
+      row.style.gridTemplateColumns = useWeights
+        ? "1fr 1.1fr 115px 1fr 78px auto auto"
+        : "1fr 1.1fr 115px 1fr auto auto";
 
       const nameInput = document.createElement("input");
       nameInput.type = "text";
@@ -229,17 +254,32 @@
       });
       row.appendChild(nameInput);
 
-      if (useEmails) {
-        const emailInput = document.createElement("input");
-        emailInput.type = "email";
-        emailInput.placeholder = "email@example.com (optional)";
-        emailInput.value = member.email || "";
-        emailInput.setAttribute("aria-label", `Participant ${idx + 1} email`);
-        emailInput.addEventListener("input", (e) => {
-          participants[idx].email = e.target.value;
-        });
-        row.appendChild(emailInput);
-      }
+      const emailInput = document.createElement("input");
+      emailInput.type = "email";
+      emailInput.placeholder = "email@example.com";
+      emailInput.value = member.email || "";
+      emailInput.required = true;
+      emailInput.setAttribute("aria-label", `Participant ${idx + 1} email`);
+      emailInput.addEventListener("input", (e) => {
+        participants[idx].email = e.target.value;
+      });
+      row.appendChild(emailInput);
+
+      const ccSelect = buildCountryCodeSelect(member.country_code || "+1", (val) => {
+        participants[idx].country_code = val;
+      });
+      row.appendChild(ccSelect);
+
+      const phoneInput = document.createElement("input");
+      phoneInput.type = "tel";
+      phoneInput.placeholder = "Phone (e.g. 5550109988)";
+      phoneInput.value = member.phone_number || "";
+      phoneInput.required = true;
+      phoneInput.setAttribute("aria-label", `Participant ${idx + 1} phone number`);
+      phoneInput.addEventListener("input", (e) => {
+        participants[idx].phone_number = e.target.value;
+      });
+      row.appendChild(phoneInput);
 
       if (useWeights) {
         const weightInput = document.createElement("input");
@@ -402,7 +442,8 @@
       const attemptsSuffix = share.attempts && share.attempts > 1 ? ` • Attempt #${share.attempts}` : "";
       const creditSuffix = share.creditedcents && share.creditedcents > 0 ? ` • Credited ${share.creditedformatted}` : "";
       const remindedSuffix = share.reminder_count && share.reminder_count > 0 ? ` • Reminded ${share.reminder_count}x` : "";
-      subEl.textContent = `${share.shareid}${attemptsSuffix}${creditSuffix}${remindedSuffix}`;
+      const contactLine = [share.email, share.phone_e164].filter(Boolean).join(" • ");
+      subEl.textContent = `${share.shareid}${contactLine ? ` • ${contactLine}` : ""}${attemptsSuffix}${creditSuffix}${remindedSuffix}`;
 
       main.appendChild(nameEl);
       main.appendChild(subEl);
@@ -529,8 +570,80 @@
       actions.appendChild(copyBtn);
       actions.appendChild(openBtn);
 
+      const editContactBtn = document.createElement("button");
+      editContactBtn.type = "button";
+      editContactBtn.className = "btn btn-secondary";
+      editContactBtn.textContent = "Edit Contact";
+      actions.appendChild(editContactBtn);
+
       card.appendChild(main);
       card.appendChild(actions);
+
+      // Inline contact edit row
+      const contactEditRow = document.createElement("div");
+      contactEditRow.className = "hidden";
+      contactEditRow.style.width = "100%";
+      contactEditRow.style.display = "grid";
+      contactEditRow.style.gridTemplateColumns = "1.2fr 110px 1fr auto auto";
+      contactEditRow.style.gap = "8px";
+      contactEditRow.style.marginTop = "10px";
+
+      const ceEmail = document.createElement("input");
+      ceEmail.type = "email";
+      ceEmail.value = share.email || "";
+      ceEmail.placeholder = "email@example.com";
+      let ceCCVal = share.country_code || "+1";
+      const ceCC = buildCountryCodeSelect(ceCCVal, (v) => { ceCCVal = v; });
+      const cePhone = document.createElement("input");
+      cePhone.type = "tel";
+      cePhone.value = share.phone_number || "";
+      cePhone.placeholder = "Phone number";
+
+      const ceSave = document.createElement("button");
+      ceSave.type = "button";
+      ceSave.className = "btn btn-checkout";
+      ceSave.textContent = "Save";
+
+      const ceCancel = document.createElement("button");
+      ceCancel.type = "button";
+      ceCancel.className = "btn btn-secondary";
+      ceCancel.textContent = "Cancel";
+
+      editContactBtn.addEventListener("click", () => {
+        contactEditRow.classList.toggle("hidden");
+      });
+      ceCancel.addEventListener("click", () => {
+        contactEditRow.classList.add("hidden");
+      });
+      ceSave.addEventListener("click", async () => {
+        clearTrackerError();
+        ceSave.disabled = true;
+        try {
+          const resp = await fetch(`/api/shares/${encodeURIComponent(share.shareid)}/contact`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              email: ceEmail.value.trim(),
+              country_code: ceCCVal,
+              phone_number: cePhone.value.trim()
+            })
+          });
+          const updated = await resp.json();
+          if (!resp.ok) throw new Error(updated.error || "Failed to update contact");
+          appendActivity(`Updated contact details for ${share.name}.`);
+          renderBooking(updated);
+        } catch (err) {
+          showTrackerError(err.message);
+          ceSave.disabled = false;
+        }
+      });
+
+      contactEditRow.appendChild(ceEmail);
+      contactEditRow.appendChild(ceCC);
+      contactEditRow.appendChild(cePhone);
+      contactEditRow.appendChild(ceSave);
+      contactEditRow.appendChild(ceCancel);
+      card.appendChild(contactEditRow);
       shareList.appendChild(card);
     }
   }
@@ -617,33 +730,24 @@
   }
 
   async function sendShareReminder(shareId, memberName, existingEmail, statusEl, triggerBtn) {
-    let emailToSend = (existingEmail || "").trim();
-    let payload = {};
-    if (!emailToSend) {
-      const entered = window.prompt(`Email address for ${memberName}:`);
-      if (entered === null) return;
-      emailToSend = entered.trim();
-      if (!emailToSend) return;
-      payload = { email: emailToSend };
-    }
     clearTrackerError();
     if (triggerBtn) triggerBtn.disabled = true;
     try {
       const resp = await fetch(`/api/shares/${encodeURIComponent(shareId)}/remind`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        body: "{}"
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || "Failed to send reminder");
       if (data.status === "fallback" && data.mailto_url) {
         window.location.href = data.mailto_url;
-        if (statusEl) statusEl.textContent = "Draft opened";
+        if (statusEl) statusEl.textContent = "Email + Phone draft ready";
       } else if (statusEl) {
-        statusEl.textContent = "Reminder sent";
+        statusEl.textContent = "Email + Phone sent";
       }
       if (statusEl) statusEl.classList.add("show");
-      appendActivity(`Reminder ${data.status === "sent" ? "emailed" : "drafted"} for ${memberName}.`);
+      appendActivity(`Reminder (${data.email_status || data.status} / ${data.sms_status || "fallback"}) for ${memberName}.`);
       setTimeout(() => {
         if (statusEl) statusEl.classList.remove("show");
         if (activeBookingId) fetchBooking(activeBookingId).catch(() => {});
@@ -667,7 +771,7 @@
   customWeightsToggle.addEventListener("change", renderParticipants);
 
   addParticipantBtn.addEventListener("click", () => {
-    participants.push({ name: `Member ${participants.length + 1}`, email: "", weight: 1 });
+    participants.push({ name: `Member ${participants.length + 1}`, email: "", country_code: "+1", phone_number: "", weight: 1 });
     renderParticipants();
   });
 
@@ -703,7 +807,7 @@
     activityPanel.hidden = !showLogs.checked;
     localStorage.setItem("transitsplit_show_logs", String(showLogs.checked));
   });
-  if (localStorage.getItem("transitsplit_show_logs") === "false") showLogs.checked = false;
+  showLogs.checked = localStorage.getItem("transitsplit_show_logs") === "true";
   activityPanel.hidden = !showLogs.checked;
 
   deleteSplitBtn.addEventListener("click", async () => {
@@ -813,6 +917,8 @@
       participants = (currentBookingData.shares || []).map((s) => ({
         name: s.name,
         email: s.email || "",
+        country_code: s.country_code || "+1",
+        phone_number: s.phone_number || "",
         weight: Number(s.weight) || 1
       }));
       const hasCustom = participants.some((m) => m.weight !== participants[0].weight);
@@ -844,7 +950,9 @@
     const cleanedMembers = participants
       .map((m) => ({
         name: m.name.trim(),
-        email: includeEmailsToggle && includeEmailsToggle.checked ? (m.email || "").trim() : "",
+        email: (m.email || "").trim(),
+        country_code: (m.country_code || "+1").trim(),
+        phone_number: (m.phone_number || "").trim(),
         weight: customWeightsToggle.checked ? Number(m.weight) : 1
       }))
       .filter((m) => m.name.length > 0);
@@ -852,6 +960,17 @@
     if (cleanedMembers.length === 0) {
       showFormError("Please add at least one participant with a name.");
       return;
+    }
+
+    for (const m of cleanedMembers) {
+      if (!m.email || !m.email.includes("@")) {
+        showFormError(`Please enter a valid email address for ${m.name}.`);
+        return;
+      }
+      if (!m.country_code || m.phone_number.replace(/\D/g, "").length < 6) {
+        showFormError(`Please enter a valid country code and phone number for ${m.name}.`);
+        return;
+      }
     }
 
     if (customWeightsToggle.checked && cleanedMembers.some((m) => !Number.isFinite(m.weight) || m.weight <= 0)) {
@@ -1010,17 +1129,264 @@
     authError.classList.add("hidden");
   }
 
+  const notifWrap = document.getElementById("notifWrap");
+  const notifBtn = document.getElementById("notifBtn");
+  const notifBadge = document.getElementById("notifBadge");
+  const notifDrawer = document.getElementById("notifDrawer");
+  const notifList = document.getElementById("notifList");
+  const notifMarkReadBtn = document.getElementById("notifMarkReadBtn");
+  const notifToast = document.getElementById("notifToast");
+
+  const adminViewToggle = document.getElementById("adminViewToggle");
+  const adminDashboard = document.getElementById("adminDashboard");
+  const adminKpiUsers = document.getElementById("adminKpiUsers");
+  const adminKpiSplits = document.getElementById("adminKpiSplits");
+  const adminKpiPaid = document.getElementById("adminKpiPaid");
+  const adminKpiPending = document.getElementById("adminKpiPending");
+  const adminKpiLogs = document.getElementById("adminKpiLogs");
+  const adminUserSearch = document.getElementById("adminUserSearch");
+  const adminUsersList = document.getElementById("adminUsersList");
+  const adminUserDetail = document.getElementById("adminUserDetail");
+  const adminLogUserFilter = document.getElementById("adminLogUserFilter");
+  const adminLogBookingFilter = document.getElementById("adminLogBookingFilter");
+  const adminLogStatusFilter = document.getElementById("adminLogStatusFilter");
+  const adminLogsRefreshBtn = document.getElementById("adminLogsRefreshBtn");
+  const adminLogsList = document.getElementById("adminLogsList");
+
+  let adminShowingWorkspace = false;
+  let lastNotifIdSeen = 0;
+  let notifPollTimer = null;
+
+  function showNotifToast(text) {
+    if (!notifToast) return;
+    notifToast.textContent = text;
+    notifToast.classList.remove("hidden");
+    setTimeout(() => notifToast.classList.add("hidden"), 4500);
+  }
+
+  async function fetchNotifications() {
+    if (!currentUser || !notifWrap) return;
+    try {
+      const resp = await fetch("/api/notifications");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const items = data.notifications || [];
+      const unread = data.unread_count || 0;
+      if (notifBadge) {
+        notifBadge.textContent = String(unread);
+        notifBadge.classList.toggle("hidden", unread === 0);
+      }
+      if (notifList) {
+        notifList.replaceChildren();
+        if (items.length === 0) {
+          const emptyLi = document.createElement("li");
+          emptyLi.className = "notif-item";
+          emptyLi.textContent = "No payment notifications yet.";
+          notifList.appendChild(emptyLi);
+        } else {
+          for (const item of items) {
+            const li = document.createElement("li");
+            li.className = `notif-item${item.is_read ? "" : " unread"}`;
+            li.textContent = item.message;
+            notifList.appendChild(li);
+          }
+        }
+      }
+      const newestUnread = items.find((i) => !i.is_read);
+      if (newestUnread && newestUnread.id > lastNotifIdSeen) {
+        if (lastNotifIdSeen > 0) showNotifToast(newestUnread.message);
+        lastNotifIdSeen = newestUnread.id;
+      } else if (items.length > 0 && lastNotifIdSeen === 0) {
+        lastNotifIdSeen = items[0].id;
+      }
+    } catch {
+      // Ignore transient polling errors
+    }
+  }
+
+  if (notifBtn && notifDrawer) {
+    notifBtn.addEventListener("click", () => {
+      notifDrawer.classList.toggle("hidden");
+    });
+  }
+  if (notifMarkReadBtn) {
+    notifMarkReadBtn.addEventListener("click", async () => {
+      await fetch("/api/notifications/read", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      await fetchNotifications();
+    });
+  }
+
+  async function loadAdminUsers() {
+    if (!adminUsersList) return;
+    const q = adminUserSearch ? adminUserSearch.value.trim() : "";
+    const resp = await fetch(`/api/admin/users?q=${encodeURIComponent(q)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    adminUsersList.replaceChildren();
+    for (const u of data.users || []) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "admin-user-row";
+      const left = document.createElement("span");
+      left.textContent = `${u.name} (${u.email})`;
+      const right = document.createElement("span");
+      right.className = "mono";
+      right.textContent = `${u.role} • ${u.split_count} splits`;
+      btn.appendChild(left);
+      btn.appendChild(right);
+      btn.addEventListener("click", () => loadAdminUserDetail(u.id));
+      adminUsersList.appendChild(btn);
+    }
+  }
+
+  async function loadAdminUserDetail(userId) {
+    if (!adminUserDetail) return;
+    const resp = await fetch(`/api/admin/users/${encodeURIComponent(userId)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const u = data.user;
+    adminUserDetail.classList.remove("hidden");
+    adminUserDetail.replaceChildren();
+    const title = document.createElement("strong");
+    title.textContent = `${u.name} — ${u.email} (${u.role}, ${u.auth_type})`;
+    const meta = document.createElement("div");
+    meta.className = "card-subtitle";
+    meta.textContent = `ID: ${u.id} • Phone: ${u.phone || "—"} • Splits: ${(data.splits || []).length} • Logs: ${(data.logs || []).length}`;
+    adminUserDetail.appendChild(title);
+    adminUserDetail.appendChild(meta);
+
+    if ((data.splits || []).length > 0) {
+      const list = document.createElement("div");
+      list.style.display = "flex";
+      list.style.flexDirection = "column";
+      list.style.gap = "6px";
+      list.style.marginTop = "10px";
+      for (const s of data.splits) {
+        const row = document.createElement("div");
+        row.style.display = "flex";
+        row.style.justifyContent = "space-between";
+        row.style.alignItems = "center";
+        row.style.gap = "8px";
+        row.style.padding = "6px 8px";
+        row.style.border = "1px solid var(--line)";
+        const info = document.createElement("span");
+        info.className = "mono";
+        info.textContent = `${s.bookingid} • ${s.title} (${s.totalamount}) • ${s.paidcount}/${s.totalshares} paid`;
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-reissue";
+        delBtn.style.padding = "4px 8px";
+        delBtn.style.fontSize = "0.7rem";
+        delBtn.textContent = "Admin Delete Split";
+        delBtn.addEventListener("click", async () => {
+          const warn = s.paidcount > 0
+            ? `ADMIN OVERRIDE: '${s.title}' has ${s.paidcount} paid share(s). Delete anyway?`
+            : `Delete split '${s.title}' (${s.bookingid})?`;
+          if (!window.confirm(warn)) return;
+          delBtn.disabled = true;
+          const delResp = await fetch(`/api/admin/bookings/${encodeURIComponent(s.bookingid)}`, {
+            method: "DELETE"
+          });
+          if (delResp.ok) {
+            showNotifToast(`Admin deleted split ${s.bookingid}.`);
+            await loadAdminDashboard();
+            await loadAdminUserDetail(u.id);
+          } else {
+            delBtn.disabled = false;
+          }
+        });
+        row.appendChild(info);
+        row.appendChild(delBtn);
+        list.appendChild(row);
+      }
+      adminUserDetail.appendChild(list);
+    }
+  }
+
+  async function loadAdminLogs() {
+    if (!adminLogsList) return;
+    const params = new URLSearchParams();
+    if (adminLogUserFilter && adminLogUserFilter.value.trim()) params.set("user_id", adminLogUserFilter.value.trim());
+    if (adminLogBookingFilter && adminLogBookingFilter.value.trim()) params.set("booking_id", adminLogBookingFilter.value.trim());
+    if (adminLogStatusFilter && adminLogStatusFilter.value) params.set("status", adminLogStatusFilter.value);
+    const resp = await fetch(`/api/admin/logs?${params.toString()}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    adminLogsList.replaceChildren();
+    for (const log of data.logs || []) {
+      const li = document.createElement("li");
+      li.className = "activity-item";
+      const msg = document.createElement("span");
+      msg.textContent = `[${log.status}] ${log.user_email} • ${log.booking_id} — ${log.message}`;
+      const ts = document.createElement("span");
+      ts.className = "activity-time tabular";
+      ts.textContent = (log.timestamp || "").slice(11, 19);
+      li.appendChild(msg);
+      li.appendChild(ts);
+      adminLogsList.appendChild(li);
+    }
+  }
+
+  async function loadAdminDashboard() {
+    if (!currentUser || currentUser.role !== "admin") return;
+    try {
+      const ovResp = await fetch("/api/admin/overview");
+      if (ovResp.ok) {
+        const ov = await ovResp.json();
+        if (adminKpiUsers) adminKpiUsers.textContent = String(ov.total_users);
+        if (adminKpiSplits) adminKpiSplits.textContent = String(ov.total_splits);
+        if (adminKpiPaid) adminKpiPaid.textContent = String(ov.paid_shares);
+        if (adminKpiPending) adminKpiPending.textContent = String(ov.pending_shares);
+        if (adminKpiLogs) adminKpiLogs.textContent = String(ov.total_logs);
+      }
+      await Promise.all([loadAdminUsers(), loadAdminLogs()]);
+    } catch {
+      // Ignore transient admin load errors
+    }
+  }
+
+  if (adminViewToggle) {
+    adminViewToggle.addEventListener("click", () => {
+      adminShowingWorkspace = !adminShowingWorkspace;
+      if (adminDashboard) adminDashboard.classList.toggle("hidden", adminShowingWorkspace);
+      if (appWorkspace) appWorkspace.classList.toggle("hidden", !adminShowingWorkspace);
+      adminViewToggle.textContent = adminShowingWorkspace ? "Admin Dashboard" : "Customer Workspace";
+      if (!adminShowingWorkspace) loadAdminDashboard();
+    });
+  }
+  if (adminUserSearch) adminUserSearch.addEventListener("input", () => loadAdminUsers());
+  if (adminLogsRefreshBtn) adminLogsRefreshBtn.addEventListener("click", () => loadAdminLogs());
+  if (adminLogUserFilter) adminLogUserFilter.addEventListener("input", () => loadAdminLogs());
+  if (adminLogBookingFilter) adminLogBookingFilter.addEventListener("input", () => loadAdminLogs());
+  if (adminLogStatusFilter) adminLogStatusFilter.addEventListener("change", () => loadAdminLogs());
+
   function applyAuthUser(user) {
     currentUser = user || null;
     const signedIn = Boolean(currentUser);
+    const isAdmin = Boolean(currentUser && currentUser.role === "admin");
     if (authPortal) authPortal.classList.toggle("hidden", signedIn);
-    if (appWorkspace) appWorkspace.classList.toggle("hidden", !signedIn);
     if (authChip) authChip.classList.toggle("hidden", !signedIn);
+    if (notifWrap) notifWrap.classList.toggle("hidden", !signedIn);
+    if (adminViewToggle) adminViewToggle.classList.toggle("hidden", !isAdmin);
 
     if (signedIn) {
       authUserLabel.textContent = currentUser.name || currentUser.email;
+      adminShowingWorkspace = !isAdmin;
+      if (adminDashboard) adminDashboard.classList.toggle("hidden", !isAdmin);
+      if (appWorkspace) appWorkspace.classList.toggle("hidden", isAdmin);
+      if (adminViewToggle && isAdmin) adminViewToggle.textContent = "Customer Workspace";
+      if (notifPollTimer) clearInterval(notifPollTimer);
+      fetchNotifications();
+      notifPollTimer = setInterval(fetchNotifications, 5000);
     } else {
       authUserLabel.textContent = "";
+      if (adminDashboard) adminDashboard.classList.add("hidden");
+      if (appWorkspace) appWorkspace.classList.add("hidden");
+      if (notifDrawer) notifDrawer.classList.add("hidden");
+      if (notifPollTimer) {
+        clearInterval(notifPollTimer);
+        notifPollTimer = null;
+      }
       stopPolling();
       activeBookingId = null;
       if (trackerContent) trackerContent.classList.add("hidden");
@@ -1031,6 +1397,9 @@
 
   async function loadAuthenticatedWorkspace() {
     if (!currentUser) return;
+    if (currentUser.role === "admin") {
+      await loadAdminDashboard();
+    }
     const pendingPreset = sessionStorage.getItem("transitsplit_pending_preset");
     if (pendingPreset) {
       sessionStorage.removeItem("transitsplit_pending_preset");

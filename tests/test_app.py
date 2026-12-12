@@ -860,6 +860,62 @@ class TransitSplitTests(unittest.TestCase):
         logs_resp = self.client.get(f"/api/admin/logs?booking_id={bid}").get_json()
         self.assertGreaterEqual(len(logs_resp["logs"]), 1)
 
+    def test_admin_delete_split_and_audit_log(self):
+        # Unauthenticated -> 401
+        self.assertEqual(self.client.delete("/api/admin/bookings/bk_x").status_code, 401)
+
+        # Standard user creates a split with 1 paid share and 1 unpaid Payment Link
+        self._register_and_login(name="Owner", email="owner@example.com", password="password123")
+        self.assertEqual(self.client.delete("/api/admin/bookings/bk_x").status_code, 403)
+
+        mock_stripe = MagicMock()
+        mock_stripe.v1.customers.create.return_value = SimpleNamespace(id="cus_ad")
+        mock_stripe.v1.prices.create.side_effect = [SimpleNamespace(id="pr_1"), SimpleNamespace(id="pr_2")]
+        mock_stripe.v1.payment_links.create.side_effect = [
+            SimpleNamespace(id="plink_paid", url="https://buy.stripe.com/p1"),
+            SimpleNamespace(id="plink_unpaid", url="https://buy.stripe.com/p2"),
+        ]
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_split = self.client.post("/api/splits", json={
+                "title": "Admin Delete Trip",
+                "totalamount": "100.00",
+                "currency": "usd",
+                "mode": "link",
+                "members": [_m("Alice"), _m("Bob")],
+            })
+        bid = r_split.get_json()["bookingid"]
+        s1 = r_split.get_json()["shares"][0]["shareid"]
+
+        secret = "whsec_ad_test"
+        with patch.object(ts_app, "STRIPE_WEBHOOK_SECRET", secret):
+            p_ok, h_ok = _signed_webhook(secret, "evt_ad_1", "checkout.session.completed", {
+                "payment_status": "paid",
+                "metadata": {"bookingid": bid, "shareid": s1, "attempt": "1"},
+            })
+            self.client.post("/webhooks/stripe", data=p_ok, headers=h_ok)
+
+        # Regular user cannot delete paid split -> 409
+        self.assertEqual(self.client.delete(f"/api/bookings/{bid}").status_code, 409)
+
+        # Sign in as admin and delete split (override)
+        self.client.post("/api/auth/logout")
+        self.client.post("/api/auth/login", json={"email": "admin@example.com", "password": "12345"})
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_del = self.client.delete(f"/api/admin/bookings/{bid}")
+        self.assertEqual(r_del.status_code, 200)
+        del_data = r_del.get_json()
+        self.assertTrue(del_data["deleted"])
+        self.assertEqual(del_data["prior_paidcount"], 1)
+        self.assertTrue(del_data["paid_override"])
+        mock_stripe.v1.payment_links.update.assert_called_once_with("plink_unpaid", params={"active": False})
+
+        # Audit log appears in /api/admin/logs
+        audit_logs = self.client.get("/api/admin/logs?status=admin_delete_split").get_json()["logs"]
+        self.assertEqual(len(audit_logs), 1)
+        self.assertEqual(audit_logs[0]["booking_id"], bid)
+        self.assertEqual(audit_logs[0]["admin_email"], "admin@example.com")
+        self.assertEqual(audit_logs[0]["prior_paidcount"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

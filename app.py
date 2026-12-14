@@ -1,4 +1,7 @@
+import csv
 import hashlib
+import html
+import io
 import json
 import os
 import re
@@ -14,7 +17,7 @@ from urllib.parse import quote
 import requests
 import stripe
 from dotenv import load_dotenv
-from flask import Flask, jsonify, redirect, render_template, request, session
+from flask import Flask, Response, jsonify, redirect, render_template, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
@@ -182,6 +185,20 @@ def _init_db() -> None:
                 payload_json TEXT DEFAULT '{}',
                 synced_at TEXT NOT NULL,
                 UNIQUE(user_id, provider, external_id)
+            )
+            """
+        )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS group_templates (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                default_currency TEXT NOT NULL DEFAULT 'usd',
+                members_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             )
             """
         )
@@ -623,6 +640,36 @@ def split_weighted_cents(total_cents: int, weights: list[Decimal]) -> list[int]:
     return floors
 
 
+def _normalize_due_at(raw_due: object) -> str:
+    val = str(raw_due or "").strip()
+    if not val:
+        return ""
+    try:
+        parsed = datetime.strptime(val[:10], "%Y-%m-%d").date()
+        return parsed.isoformat()
+    except ValueError as exc:
+        raise ValueError("due_at must be a valid YYYY-MM-DD date") from exc
+
+
+def _due_status(due_at: str, locked: bool) -> tuple[bool, int | None]:
+    if not due_at:
+        return False, None
+    try:
+        due_date = datetime.strptime(due_at[:10], "%Y-%m-%d").date()
+        today = datetime.now(timezone.utc).date()
+        delta = (due_date - today).days
+        return (delta < 0 and not locked), delta
+    except ValueError:
+        return False, None
+
+
+def _csv_safe_cell(val: object) -> str:
+    s = str(val if val is not None else "")
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
 def _serialize_booking(booking: dict) -> dict:
     _ensure_booking_shape(booking)
     shares = booking["shares"]
@@ -631,6 +678,8 @@ def _serialize_booking(booking: dict) -> dict:
     failed_count = sum(1 for s in shares if s["status"] == "failed")
     total_shares = len(shares)
     locked = total_shares > 0 and paid_count == total_shares
+    due_at = str(booking.get("due_at") or "")
+    is_overdue, days_remaining = _due_status(due_at, locked)
     hidden_keys = {
         "customerid",
         "stripeobjectid",
@@ -648,6 +697,9 @@ def _serialize_booking(booking: dict) -> dict:
         "currency": booking["currency"],
         "mode": booking["mode"],
         "capture_method": booking.get("capture_method", "automatic"),
+        "due_at": due_at,
+        "is_overdue": is_overdue,
+        "days_remaining": days_remaining,
         "createdat": booking["createdat"],
         "status": "settled" if locked else "open",
         "shares": [
@@ -1778,6 +1830,11 @@ def create_split():
     manual_capture = bool(data.get("manual_capture", False)) or str(data.get("capture_method", "")).strip().lower() == "manual"
     capture_method = "manual" if manual_capture else "automatic"
 
+    try:
+        due_at = _normalize_due_at(data.get("due_at", ""))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
     raw_members = data.get("members")
     if not isinstance(raw_members, list) or not raw_members:
         return jsonify({"error": "members must be a non-empty list"}), 400
@@ -1897,6 +1954,7 @@ def create_split():
         "currency": currency,
         "mode": mode,
         "capture_method": capture_method,
+        "due_at": due_at,
         "createdat": created_at.isoformat(),
         "shares": shares,
     }
@@ -2183,6 +2241,11 @@ def update_booking(bookingid: str):
         current["currency"] = currency
         current["mode"] = mode
         current["capture_method"] = capture_method
+        if "due_at" in data:
+            try:
+                current["due_at"] = _normalize_due_at(data.get("due_at", ""))
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
         current["shares"] = new_shares
         _append_activity(current, f"Split edited (rev {edit_rev}); prior unpaid links superseded.", "info")
         _save_state()
@@ -3185,6 +3248,236 @@ def stripe_webhook():
         _save_state()
 
     return jsonify({"received": True}), 200
+
+
+@app.get("/api/templates")
+def list_group_templates():
+    user, err = _require_auth()
+    if err:
+        return err
+    with _get_db_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, name, default_currency, members_json, created_at, updated_at FROM group_templates WHERE user_id = ? ORDER BY updated_at DESC",
+            (user["id"],),
+        ).fetchall()
+    templates = []
+    for r in rows:
+        try:
+            members = json.loads(r["members_json"] or "[]")
+        except json.JSONDecodeError:
+            members = []
+        templates.append(
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "default_currency": r["default_currency"],
+                "members": members,
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            }
+        )
+    return jsonify({"templates": templates}), 200
+
+
+@app.post("/api/templates")
+def create_group_template():
+    user, err = _require_auth()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name", "")).strip()
+    if not name or len(name) > 80:
+        return jsonify({"error": "Template name is required (max 80 chars)"}), 400
+    currency = str(data.get("default_currency", "usd")).strip().lower()
+    if currency not in SUPPORTED_CURRENCIES:
+        return jsonify({"error": "default_currency must be one of USD, EUR, GBP, SGD, CAD, or AUD"}), 400
+    raw_members = data.get("members")
+    if not isinstance(raw_members, list) or not raw_members:
+        return jsonify({"error": "members must be a non-empty list"}), 400
+
+    cleaned_members = []
+    for item in raw_members:
+        if not isinstance(item, dict):
+            continue
+        m_name = str(item.get("name", "")).strip()
+        m_email = str(item.get("email", "")).strip().lower()
+        m_cc = str(item.get("country_code", "+1")).strip()
+        m_phone = str(item.get("phone_number", item.get("phone", ""))).strip()
+        if not m_name:
+            continue
+        if not m_email or not _valid_email(m_email):
+            return jsonify({"error": f"Valid email required for '{m_name}'"}), 400
+        try:
+            cc, digits, e164 = _normalize_phone(m_cc, m_phone)
+        except ValueError as exc:
+            return jsonify({"error": f"{exc} (for '{m_name}')"}), 400
+        try:
+            weight = float(item.get("weight", 1) or 1)
+            if weight <= 0:
+                weight = 1.0
+        except (ValueError, TypeError):
+            weight = 1.0
+        cleaned_members.append(
+            {
+                "name": m_name,
+                "email": m_email,
+                "country_code": cc,
+                "phone_number": digits,
+                "phone_e164": e164,
+                "weight": weight,
+            }
+        )
+    if not cleaned_members:
+        return jsonify({"error": "At least one valid participant is required"}), 400
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _get_db_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO group_templates (user_id, name, default_currency, members_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (user["id"], name, currency, json.dumps(cleaned_members), now_iso, now_iso),
+        )
+        tid = cur.lastrowid
+    return jsonify(
+        {
+            "id": tid,
+            "name": name,
+            "default_currency": currency,
+            "members": cleaned_members,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
+    ), 201
+
+
+@app.delete("/api/templates/<int:template_id>")
+def delete_group_template(template_id: int):
+    user, err = _require_auth()
+    if err:
+        return err
+    with _get_db_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM group_templates WHERE id = ? AND user_id = ?",
+            (template_id, user["id"]),
+        )
+    if cur.rowcount == 0:
+        return jsonify({"error": "Template not found"}), 404
+    return jsonify({"deleted": True, "id": template_id}), 200
+
+
+@app.get("/api/bookings/<bookingid>/export")
+def export_booking_csv(bookingid: str):
+    user, err = _require_auth()
+    if err:
+        return err
+    with _store_lock:
+        booking = BOOKINGS.get(bookingid)
+        if not booking or booking.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        if user.get("role") != "admin" and booking.get("userid") != user["id"]:
+            return jsonify({"error": "Forbidden"}), 403
+        serialized = _serialize_booking(booking)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "booking_id",
+            "title",
+            "currency",
+            "booking_status",
+            "due_at",
+            "share_id",
+            "participant_name",
+            "email",
+            "phone_e164",
+            "amount_minor",
+            "amount_formatted",
+            "share_status",
+            "attempts",
+            "created_at",
+        ]
+    )
+    for share in serialized["shares"]:
+        writer.writerow(
+            [
+                _csv_safe_cell(serialized["bookingid"]),
+                _csv_safe_cell(serialized["title"]),
+                _csv_safe_cell(serialized["currency"].upper()),
+                _csv_safe_cell(serialized["status"]),
+                _csv_safe_cell(serialized.get("due_at", "")),
+                _csv_safe_cell(share["shareid"]),
+                _csv_safe_cell(share["name"]),
+                _csv_safe_cell(share.get("email", "")),
+                _csv_safe_cell(share.get("phone_e164", "")),
+                share["amountcents"],
+                _csv_safe_cell(share["amountformatted"]),
+                _csv_safe_cell(share["status"]),
+                share.get("attempts", 1),
+                _csv_safe_cell(serialized["createdat"]),
+            ]
+        )
+    csv_body = buf.getvalue()
+    safe_filename = re.sub(r"[^a-zA-Z0-9_-]", "_", bookingid)
+    return Response(
+        csv_body,
+        mimetype="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="transitsplit-{safe_filename}.csv"'},
+    )
+
+
+@app.get("/api/bookings/<bookingid>/receipt")
+def booking_printable_receipt(bookingid: str):
+    user, err = _require_auth()
+    if err:
+        return err
+    with _store_lock:
+        booking = BOOKINGS.get(bookingid)
+        if not booking or booking.get("deleted", False):
+            return jsonify({"error": "Booking not found"}), 404
+        if user.get("role") != "admin" and booking.get("userid") != user["id"]:
+            return jsonify({"error": "Forbidden"}), 403
+        b = _serialize_booking(booking)
+
+    rows_html = []
+    for s in b["shares"]:
+        rows_html.append(
+            f"<tr>"
+            f"<td>{html.escape(str(s['name']))}</td>"
+            f"<td>{html.escape(str(s.get('email', '')))}</td>"
+            f"<td>{html.escape(str(s.get('phone_e164', '')))}</td>"
+            f"<td style='font-family:monospace;'>{html.escape(str(s['shareid']))}</td>"
+            f"<td style='text-align:right;font-family:monospace;'>{html.escape(str(s['amountformatted']))}</td>"
+            f"<td style='text-transform:uppercase;font-weight:700;'>{html.escape(str(s['status']))}</td>"
+            f"</tr>"
+        )
+    due_line = f"<p><strong>Target Settlement Date:</strong> {html.escape(b['due_at'])}</p>" if b.get("due_at") else ""
+    doc = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8" />
+<title>TransitSplit Settlement Receipt — {html.escape(b['bookingid'])}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #111; max-width: 820px; margin: 32px auto; padding: 0 20px; }}
+  .head {{ display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #111; padding-bottom: 14px; margin-bottom: 20px; }}
+  table {{ width: 100%; border-collapse: collapse; margin-top: 16px; }}
+  th, td {{ border-bottom: 1px solid #ddd; padding: 10px 8px; text-align: left; font-size: 13px; }}
+  th {{ text-transform: uppercase; font-size: 11px; letter-spacing: .06em; color: #555; }}
+  .pill {{ display: inline-block; padding: 4px 10px; border: 1px solid #111; font-size: 12px; font-weight: 700; text-transform: uppercase; }}
+  @media print {{ .no-print {{ display: none; }} }}
+</style></head><body>
+<div class="head">
+  <div><div style="font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:#555;">TransitSplit Settlement Audit Pack</div>
+  <h1 style="margin:6px 0 4px;">{html.escape(b['title'])}</h1>
+  <div style="font-family:monospace;font-size:12px;">Booking ID: {html.escape(b['bookingid'])} · Created: {html.escape(b['createdat'][:19])} UTC</div></div>
+  <div><span class="pill">{'LOCKED — SETTLED' if b['locked'] else 'OPEN — AWAITING SHARES'}</span><br/><button class="no-print" onclick="window.print()" style="margin-top:10px;padding:6px 12px;cursor:pointer;">Print / Save PDF</button></div>
+</div>
+<p><strong>Total:</strong> {html.escape(b['totalamount'])} ({b['totalcents']} minor units · {html.escape(b['currency'].upper())}) &nbsp;|&nbsp; <strong>Settled:</strong> {b['paidcount']} / {b['totalshares']} shares</p>
+{due_line}
+<table><thead><tr><th>Participant</th><th>Email</th><th>Phone</th><th>Share ID</th><th style="text-align:right;">Amount</th><th>Status</th></tr></thead>
+<tbody>{''.join(rows_html)}</tbody></table>
+</body></html>"""
+    return Response(doc, mimetype="text/html; charset=utf-8")
 
 
 if __name__ == "__main__":

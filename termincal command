@@ -1,0 +1,1 @@
+stripe listen --all-snapshot --forward-to localhost:5000/webhooks/stripe

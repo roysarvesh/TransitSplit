@@ -968,6 +968,65 @@ class TransitSplitTests(unittest.TestCase):
         for c in conns:
             self.assertNotIn("access_token", c)
 
+    def test_group_templates_due_date_and_accounting_exports(self):
+        self._register_and_login()
+
+        # Reject INR currency on template
+        bad_tpl = self.client.post("/api/templates", json={
+            "name": "Bad INR Group",
+            "default_currency": "inr",
+            "members": [_m("Alice")],
+        })
+        self.assertEqual(bad_tpl.status_code, 400)
+
+        # Create, list, and delete reusable group roster
+        r_tpl = self.client.post("/api/templates", json={
+            "name": "Tokyo Crew",
+            "default_currency": "usd",
+            "members": [_m("Alice"), _m("Bob")],
+        })
+        self.assertEqual(r_tpl.status_code, 201)
+        tid = r_tpl.get_json()["id"]
+        self.assertEqual(len(self.client.get("/api/templates").get_json()["templates"]), 1)
+
+        # Create a split with a past due_at to verify overdue calculation & exports
+        mock_stripe = MagicMock()
+        mock_stripe.v1.customers.create.return_value = SimpleNamespace(id="cus_exp")
+        mock_stripe.v1.checkout.sessions.create.side_effect = [
+            SimpleNamespace(id="cs_exp1", url="https://checkout.stripe.com/pay/exp1"),
+            SimpleNamespace(id="cs_exp2", url="https://checkout.stripe.com/pay/exp2"),
+        ]
+        with patch.object(ts_app, "_get_stripe_client", return_value=mock_stripe):
+            r_split = self.client.post("/api/splits", json={
+                "title": "=SUM(1,2) Offsite Hotel",
+                "totalamount": "120.00",
+                "currency": "usd",
+                "due_at": "2020-01-01",
+                "members": [_m("Alice"), _m("Bob")],
+            })
+        self.assertEqual(r_split.status_code, 201)
+        split_data = r_split.get_json()
+        self.assertEqual(split_data["due_at"], "2020-01-01")
+        self.assertTrue(split_data["is_overdue"])
+        bid = split_data["bookingid"]
+
+        # CSV export neutralizes formula injection and hides internal Stripe IDs
+        r_csv = self.client.get(f"/api/bookings/{bid}/export")
+        self.assertEqual(r_csv.status_code, 200)
+        csv_text = r_csv.get_data(as_text=True)
+        self.assertIn("'=SUM(1,2) Offsite Hotel", csv_text)
+        self.assertNotIn("cus_exp", csv_text)
+        self.assertNotIn("cs_exp1", csv_text)
+
+        # Printable receipt escapes HTML and returns 200
+        r_rec = self.client.get(f"/api/bookings/{bid}/receipt")
+        self.assertEqual(r_rec.status_code, 200)
+        self.assertIn("TransitSplit Settlement Audit Pack", r_rec.get_data(as_text=True))
+
+        # Delete template
+        self.assertEqual(self.client.delete(f"/api/templates/{tid}").status_code, 200)
+        self.assertEqual(len(self.client.get("/api/templates").get_json()["templates"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

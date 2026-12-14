@@ -379,6 +379,24 @@
     bookingModeEl.textContent = booking.capture_method === "manual" ? `${modeLabel} (Hold & Capture)` : modeLabel;
     activeBookingId = booking.bookingid;
 
+    const bookingDueWrap = document.getElementById("bookingDueWrap");
+    const bookingDueText = document.getElementById("bookingDueText");
+    if (bookingDueWrap && bookingDueText) {
+      if (booking.due_at) {
+        let suffix = "";
+        if (!booking.locked && typeof booking.days_remaining === "number") {
+          suffix = booking.is_overdue
+            ? ` (Overdue by ${Math.abs(booking.days_remaining)}d)`
+            : ` (${booking.days_remaining}d left)`;
+        }
+        bookingDueText.textContent = `${booking.due_at}${suffix}`;
+        bookingDueText.style.color = booking.is_overdue ? "var(--red, #dc2626)" : "";
+        bookingDueWrap.classList.remove("hidden");
+      } else {
+        bookingDueWrap.classList.add("hidden");
+      }
+    }
+
     const canDelete = booking.paidcount === 0;
     deleteSplitBtn.classList.toggle("hidden", !canDelete);
     deleteSplitBtn.hidden = !canDelete;
@@ -995,6 +1013,7 @@
           totalamount: amountInput.value,
           currency: currencySelect.value,
           mode: selectedMode(),
+          due_at: document.getElementById("dueAt") ? document.getElementById("dueAt").value : "",
           manual_capture: Boolean(manualCaptureToggle && manualCaptureToggle.checked),
           members: cleanedMembers
         })
@@ -1976,7 +1995,140 @@
     });
   }
 
-  refreshAuthState().then(() => refreshSplitwiseStatus());
+  // --- Saved Group Rosters, Clone Next Leg & Accounting Exports ---
+  const rosterSelect = document.getElementById("rosterSelect");
+  const loadRosterBtn = document.getElementById("loadRosterBtn");
+  const saveRosterBtn = document.getElementById("saveRosterBtn");
+  const deleteRosterBtn = document.getElementById("deleteRosterBtn");
+  const cloneSplitBtn = document.getElementById("cloneSplitBtn");
+  const exportCsvBtn = document.getElementById("exportCsvBtn");
+  const printReceiptBtn = document.getElementById("printReceiptBtn");
+  let savedRostersCache = [];
+
+  async function refreshRosters() {
+    if (!currentUser || !rosterSelect) return;
+    try {
+      const resp = await fetch("/api/templates");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      savedRostersCache = data.templates || [];
+      rosterSelect.replaceChildren();
+      if (!savedRostersCache.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "No saved rosters yet";
+        rosterSelect.appendChild(opt);
+        return;
+      }
+      for (const tpl of savedRostersCache) {
+        const opt = document.createElement("option");
+        opt.value = String(tpl.id);
+        opt.textContent = `${tpl.name} (${tpl.members.length} members · ${tpl.default_currency.toUpperCase()})`;
+        rosterSelect.appendChild(opt);
+      }
+    } catch {
+      // Ignore transient roster load errors
+    }
+  }
+
+  if (loadRosterBtn && rosterSelect) {
+    loadRosterBtn.addEventListener("click", () => {
+      const id = Number(rosterSelect.value);
+      const tpl = savedRostersCache.find((t) => t.id === id);
+      if (!tpl) return;
+      currencySelect.value = tpl.default_currency || "usd";
+      participants = tpl.members.map((m) => ({
+        name: m.name || "",
+        email: m.email || "",
+        country_code: m.country_code || "+1",
+        phone_number: m.phone_number || "",
+        weight: Number(m.weight) || 1
+      }));
+      customWeightsToggle.checked = participants.some((m) => m.weight !== participants[0].weight);
+      updateCurrencyAndModeUI();
+      renderParticipants();
+      appendActivity(`Loaded saved roster "${tpl.name}".`);
+    });
+  }
+
+  if (saveRosterBtn) {
+    saveRosterBtn.addEventListener("click", async () => {
+      clearFormError();
+      const name = window.prompt("Name this group roster (e.g. Tokyo Crew, Q4 Offsite):", titleInput.value.trim() || "Travel Group");
+      if (!name || !name.trim()) return;
+      const resp = await fetch("/api/templates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: name.trim(),
+          default_currency: currencySelect.value,
+          members: participants
+        })
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showFormError(data.error || "Unable to save roster");
+        return;
+      }
+      await refreshRosters();
+      if (rosterSelect) rosterSelect.value = String(data.id);
+      appendActivity(`Saved group roster "${data.name}".`);
+    });
+  }
+
+  if (deleteRosterBtn && rosterSelect) {
+    deleteRosterBtn.addEventListener("click", async () => {
+      const id = Number(rosterSelect.value);
+      if (!id) return;
+      if (!window.confirm("Delete this saved group roster?")) return;
+      const resp = await fetch(`/api/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (resp.ok) {
+        await refreshRosters();
+        appendActivity("Deleted saved group roster.");
+      }
+    });
+  }
+
+  if (cloneSplitBtn) {
+    cloneSplitBtn.addEventListener("click", () => {
+      if (!activeBookingData) return;
+      editingBookingId = null;
+      if (cancelEditBtn) cancelEditBtn.classList.add("hidden");
+      titleInput.value = `${activeBookingData.title} — Next Leg`;
+      currencySelect.value = activeBookingData.currency || "usd";
+      participants = (activeBookingData.shares || []).map((s) => ({
+        name: s.name || "",
+        email: s.email || "",
+        country_code: s.country_code || "+1",
+        phone_number: s.phone_number || "",
+        weight: Number(s.weight) || 1
+      }));
+      customWeightsToggle.checked = participants.some((m) => m.weight !== participants[0].weight);
+      updateCurrencyAndModeUI();
+      renderParticipants();
+      document.getElementById("stage-01")?.scrollIntoView({ behavior: "smooth" });
+      appendActivity(`Cloned group roster from ${activeBookingData.bookingid} for next leg.`);
+    });
+  }
+
+  if (exportCsvBtn) {
+    exportCsvBtn.addEventListener("click", () => {
+      if (!activeBookingId) return;
+      window.location.href = `/api/bookings/${encodeURIComponent(activeBookingId)}/export`;
+    });
+  }
+
+  if (printReceiptBtn) {
+    printReceiptBtn.addEventListener("click", () => {
+      if (!activeBookingId) return;
+      window.open(`/api/bookings/${encodeURIComponent(activeBookingId)}/receipt`, "_blank", "noopener");
+    });
+  }
+
+  refreshAuthState().then(() => {
+    refreshSplitwiseStatus();
+    refreshRosters();
+  });
   checkHealth();
 
   // Initial render of Stage 01 configurator

@@ -6,7 +6,7 @@ import smtplib
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from email.message import EmailMessage
 from urllib.parse import quote
@@ -25,6 +25,20 @@ app.secret_key = os.environ.get("FLASK_SECRET_KEY", "dev-secret-change-me")
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "").strip()
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
 APP_BASE_URL = os.getenv("APP_BASE_URL", "http://localhost:5000").rstrip("/")
+
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SECURE"] = APP_BASE_URL.startswith("https://")
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=7)
+
+
+def _current_base_url() -> str:
+    try:
+        if request and request.url_root:
+            return request.url_root.rstrip("/")
+    except RuntimeError:
+        pass
+    return APP_BASE_URL
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -707,8 +721,8 @@ def _create_stripe_share_payment(
                     "quantity": 1,
                 }
             ],
-            "success_url": f"{APP_BASE_URL}/?booking_id={booking_id}&session_id={{CHECKOUT_SESSION_ID}}",
-            "cancel_url": f"{APP_BASE_URL}/?booking_id={booking_id}&canceled=1",
+            "success_url": f"{_current_base_url()}/?payment=success&booking_id={booking_id}&share_id={share_id}&session_id={{CHECKOUT_SESSION_ID}}",
+            "cancel_url": f"{_current_base_url()}/?payment=cancelled&booking_id={booking_id}&share_id={share_id}",
             "metadata": metadata,
             "payment_intent_data": pi_data,
         }
@@ -737,7 +751,7 @@ def _create_stripe_share_payment(
         "payment_intent_data": pi_data,
         "after_completion": {
             "type": "redirect",
-            "redirect": {"url": f"{APP_BASE_URL}/?booking_id={booking_id}"},
+            "redirect": {"url": f"{_current_base_url()}/?payment=success&booking_id={booking_id}&share_id={share_id}"},
         },
         "customer_creation": "if_required",
     }
@@ -785,6 +799,7 @@ def auth_register():
         return jsonify({"error": "An account with that email already exists"}), 409
 
     session["user_id"] = user_row["id"]
+    session.permanent = True
     return jsonify({"user": _serialize_user(user_row)}), 201
 
 
@@ -804,6 +819,7 @@ def auth_login():
         return jsonify({"error": "Invalid email or password"}), 401
 
     session["user_id"] = user_row["id"]
+    session.permanent = True
     return jsonify({"user": _serialize_user(user_row)}), 200
 
 
@@ -862,6 +878,7 @@ def auth_google():
             user_row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
 
     session["user_id"] = user_row["id"]
+    session.permanent = True
     return jsonify({"user": _serialize_user(user_row)}), 200
 
 
@@ -1495,6 +1512,7 @@ def splitwise_demo_login():
         )
         conn.commit()
     session["user_id"] = uid
+    session.permanent = True
     sync_summary = _sync_splitwise_for_user(uid)
     return jsonify({"user": _serialize_user(user_row), "sync": sync_summary}), 200
 

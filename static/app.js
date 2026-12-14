@@ -1440,6 +1440,20 @@
     }
     const urlParams = new URLSearchParams(window.location.search);
     const initialBookingId = urlParams.get("booking_id");
+    const paymentState = urlParams.get("payment");
+    if (paymentState === "success") {
+      if (typeof showToast === "function") showToast("Payment completed! Syncing settlement status...", "success");
+      appendActivity("Returned from Stripe Checkout (payment=success).");
+    } else if (paymentState === "cancelled") {
+      if (typeof showToast === "function") showToast("Checkout cancelled. You can retry anytime.", "info");
+    }
+    if (paymentState || urlParams.has("session_id") || urlParams.has("share_id")) {
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete("payment");
+      cleanUrl.searchParams.delete("session_id");
+      cleanUrl.searchParams.delete("share_id");
+      window.history.replaceState({}, "", cleanUrl);
+    }
     try {
       const bookings = await refreshBookingList(initialBookingId);
       const booking = bookings.find((item) => item.bookingid === initialBookingId) || bookings[0];
@@ -1462,6 +1476,14 @@
         applyAuthUser(data.user);
         await loadAuthenticatedWorkspace();
         return data.user;
+      }
+      const urlParams = new URLSearchParams(window.location.search);
+      const paymentState = urlParams.get("payment");
+      if (paymentState === "success" && authError) {
+        authError.textContent = "Payment received! Thank you — the organizer has been notified.";
+        authError.style.color = "var(--green, #16a34a)";
+        authError.style.borderColor = "var(--green, #16a34a)";
+        authError.classList.remove("hidden");
       }
     } catch {
       // Fall through to signed-out portal
